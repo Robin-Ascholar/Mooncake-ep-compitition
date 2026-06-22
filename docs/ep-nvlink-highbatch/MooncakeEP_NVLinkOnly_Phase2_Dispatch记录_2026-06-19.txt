@@ -1,0 +1,624 @@
+MooncakeEP NVLink-only Phase 2 dispatch 记录
+日期：2026-06-19
+
+一、目标
+
+Phase 2 的目标不是直接冲性能，而是先证明：
+
+    MC_EP_TRANSPORT=nvlink_only
+
+下可以绕开 MooncakeEP 原有 RDMA/IBGDA low-latency dispatch kernel，
+走一条新的单机 CUDA IPC / NVLink 数据面，并且仍然保持现有 Python
+Buffer.dispatch 返回接口兼容。
+
+本阶段先完成 BF16 dispatch，随后继续补了 BF16 combine correctness-first 版本。
+
+不做：
+
+    FP8 dispatch
+    compact recv_x 对外形状
+    最终性能优化
+
+
+二、实现边界
+
+保留旧路径：
+
+    MooncakeEpBuffer::dispatch()
+
+在普通模式下仍然调用原来的 mooncake::dispatch low-latency kernel。
+
+新增路径：
+
+    如果 nvlink_only_ == true：
+        调用 mooncake::nvlink_only_dispatch_bf16()
+
+    如果 nvlink_only_ == true：
+        MooncakeEpBuffer::combine()
+        调用 mooncake::nvlink_only_combine_bf16()
+
+新增 CUDA 文件：
+
+    mooncake-ep/src/mooncake_ep_nvlink_kernel.cu
+
+新增 API 原型：
+
+    mooncake-ep/include/mooncake_ep_api.cuh
+
+构建系统更新：
+
+    mooncake-ep/src/CMakeLists.txt
+    mooncake-ep/setup.py
+
+
+三、当前 dispatch 数据面设计
+
+这一版选择 correctness-first 的两阶段方案：
+
+1. 每个 rank 本地 pack message 到自己的 gdr_buffer staging 区。
+
+    message 内容：
+
+        int32 token_idx
+        int32 local_expert
+        int32 topk_pos
+        int32 src_rank
+        bf16[hidden] payload
+
+    message 按 dst_rank 分区：
+
+        local_buffer[buffer_idx].messages[dst_rank][message_idx]
+
+2. 每个 rank 通过 cudaIpcOpenMemHandle 得到的 ipc_peer_ptrs 读取所有 peer 的 staging 区。
+
+    对每个 src_rank：
+
+        等待 src_rank ready_seq
+        读取 src_rank 发给当前 rank 的 send_count
+        扫描 messages
+        统计每个 local_expert / src_rank count
+
+3. 构造兼容旧接口的 packed metadata。
+
+    packed_recv_count[local_expert]
+
+    packed_recv_layout_range[local_expert, src_rank]
+        high 32 bits: begin
+        low 32 bits: count
+
+    packed_recv_src_info[local_expert, begin : begin + count]
+        token_idx
+
+4. 再次扫描 peer staging，将 payload 写入：
+
+    packed_recv_x[local_expert, dst_token, hidden]
+
+当前 dispatch 返回的 packed_recv_x 形状仍然保持旧接口：
+
+    [num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank, hidden]
+
+这不是最终高性能 layout。
+保留这个形状是为了先让上层 handle / combine 接口不破。
+后续性能优化阶段应该继续推进 compact external/internal layout。
+
+
+四、同步方式
+
+当前 CUDA 侧使用每个 rank staging header 里的 ready_seq 做跨 GPU 可见同步：
+
+    pack_local_messages_kernel
+    mark_ready_kernel
+    count_recv_messages_kernel 等待所有 peer ready_seq
+    build_layout_kernel
+    fill_recv_messages_kernel 再等待并读取 peer message
+
+ready_seq 使用 cuda::atomic_ref<int, cuda::thread_scope_system>：
+
+    store: release
+    load: acquire
+
+并在 ready store 前调用 __threadfence_system()。
+
+这是第一版保守同步方案。
+后续可以改成更细粒度的 per-peer/per-buffer signal，或者把 count/layout 与 copy 合并。
+
+
+五、buffer layout
+
+nvlink_only Phase 1 的 get_ep_buffer_size_hint 已经不再使用旧 BufferPair。
+
+Phase 2 当前实际使用 gdr_buffer 的前两个 dispatch staging buffer：
+
+    buffer 0
+    buffer 1
+
+每个 buffer 内部：
+
+    ready int32
+    send_counts[num_ranks]
+    messages[num_ranks][num_max_dispatch_tokens_per_rank * num_topk]
+
+每个 message 按 128B 对齐：
+
+    align(hidden * sizeof(bf16) + 16B header, 128B)
+
+当前 staging 按实际 topk selection 上限分配，不按 num_experts 全展开。
+
+
+六、当前 combine 数据面设计
+
+combine 第一版同样是 correctness-first。
+
+关键判断：
+
+    expert owner rank 上只有 expert output 和 dispatch handle；
+    topk_weights 属于 source rank 本地语义。
+
+因此当前 combine 采用：
+
+1. expert owner rank 根据 dispatch 产生的：
+
+        src_info
+        layout_range
+
+   将每个 expert output message 写回对应 source rank 的 staging 区。
+
+2. source rank 读取所有 peer 写给自己的 combine messages。
+
+3. source rank 使用本地：
+
+        topk_idx
+        topk_weights
+
+   找到 token 对应 expert 的权重。
+
+4. 使用 float accumulator 做 weighted reduce：
+
+        combined_accum[token, hidden] += payload * weight
+
+5. 最后 cast 回 BF16：
+
+        combined_x[token, hidden]
+
+当前 combine 仍然使用和 dispatch 相同的 staging message layout：
+
+    int32 token_idx
+    int32 expert_id
+    int32 reserved
+    int32 src_rank
+    bf16[hidden] payload
+
+限制：
+
+    使用 atomicAdd(float) 做 hidden 维累加；
+    这是 correctness 版本，不是高性能版本。
+
+
+七、接口兼容状态
+
+Python 侧 Buffer.dispatch 返回：
+
+    recv_x
+    recv_count
+    handle
+    event
+    hook
+
+仍然保持不变。
+
+handle 仍然是：
+
+    (
+        packed_recv_src_info,
+        packed_recv_layout_range,
+        num_max_dispatch_tokens_per_rank,
+        hidden,
+        num_experts,
+    )
+
+限制：
+
+    use_fp8 必须为 False
+    return_recv_hook 暂不支持
+    combine 尚未接 nvlink_only 新路径
+
+
+八、测试工具更新
+
+文件：
+
+    mooncake-wheel/tests/bench_mooncake_ep_high_batch.py
+
+新增参数：
+
+    --check-dispatch
+    --dispatch-only
+
+dispatch correctness oracle 没有依赖 Mooncake CUDA collective。
+原因是之前记录过 MC_FORCE_TCP=1 下 Mooncake CUDA collective 可能 hang。
+
+当前 oracle 使用单机文件 rendezvous：
+
+    每个 rank 保存自己的 x/topk_idx 到 /tmp/mooncake_ep_dispatch_check
+    所有 rank 读回其他 rank 的输入
+    在 CPU 上重建期望的 per-local-expert dispatch 结果
+    校验 recv_count/layout_range/src_info/payload
+
+注意：
+
+    新 CUDA kernel 内同一 src_rank 的 message 顺序由 atomicAdd 决定，
+    不承诺 token 升序。
+
+因此 oracle 不要求组内顺序完全一致，
+只要求 src_info 与 payload 对应关系正确。
+
+
+九、已通过验证
+
+构建命令：
+
+    env \
+      CPATH=/output/local/usr/include:/output/local/usr/include/x86_64-linux-gnu:/output/local/usr/include/jsoncpp \
+      LIBRARY_PATH=/output/local/usr/lib/x86_64-linux-gnu \
+      LD_LIBRARY_PATH=/output/local/usr/lib/x86_64-linux-gnu \
+      PATH=/output/local/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+      /output/local/usr/bin/cmake --build /output/Mooncake/build_ep_abi0 -j4
+
+结果：
+
+    build succeeded
+
+运行环境公共变量：
+
+    LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libstdc++.so.6:/output/local_abi0/usr/lib/libglog.so.0
+    LD_LIBRARY_PATH=/output/local_abi0/usr/lib:/output/local_abi0/usr/lib/x86_64-linux-gnu:/output/local/lib/x86_64-linux-gnu:/output/local/usr/lib/x86_64-linux-gnu:/output/Mooncake/mooncake-wheel/mooncake:/output/Mooncake/build_ep_abi0/mooncake-common:/output/Mooncake/build_ep_abi0/mooncake-integration:/usr/local/lib/python3.10/site-packages/torch/lib:/usr/local/cuda/lib64
+    PYTHONPATH=/output/Mooncake/mooncake-wheel:/output/Mooncake/mooncake-wheel/tests
+    PYTHONNOUSERSITE=1
+    MC_FORCE_TCP=1
+    MC_EP_TRANSPORT=nvlink_only
+
+1. 2 卡，128 tokens
+
+    CUDA_VISIBLE_DEVICES=0,1 MASTER_PORT=8566 python \
+      /output/Mooncake/mooncake-wheel/tests/bench_mooncake_ep_high_batch.py \
+      --num-processes 2 \
+      --num-tokens 128 \
+      --hidden 7168 \
+      --num-topk 8 \
+      --num-experts 256 \
+      --check-dispatch \
+      --dispatch-only \
+      --num-warmups 1 \
+      --num-tests 1
+
+关键结果：
+
+    [rank 0] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+    [rank 1] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+    [rank 0] dispatch correctness ok
+    [rank 1] dispatch correctness ok
+
+2. 2 卡，512 tokens
+
+    CUDA_VISIBLE_DEVICES=0,1 MASTER_PORT=8567 python \
+      /output/Mooncake/mooncake-wheel/tests/bench_mooncake_ep_high_batch.py \
+      --num-processes 2 \
+      --num-tokens 512 \
+      --hidden 7168 \
+      --num-topk 8 \
+      --num-experts 256 \
+      --check-dispatch \
+      --dispatch-only \
+      --num-warmups 1 \
+      --num-tests 1
+
+关键结果：
+
+    Allocating buffer size: 304.09 MB, MC_EP_TRANSPORT=nvlink_only
+    [rank 0] dispatch correctness ok
+    [rank 1] dispatch correctness ok
+
+3. 8 卡，128 tokens
+
+    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 MASTER_PORT=8568 python \
+      /output/Mooncake/mooncake-wheel/tests/bench_mooncake_ep_high_batch.py \
+      --num-processes 8 \
+      --num-tokens 128 \
+      --hidden 7168 \
+      --num-topk 8 \
+      --num-experts 256 \
+      --check-dispatch \
+      --dispatch-only \
+      --num-warmups 1 \
+      --num-tests 1
+
+关键结果：
+
+    Allocating buffer size: 304.09 MB, MC_EP_TRANSPORT=nvlink_only
+    ranks 0-7:
+        wrapper_nvlink_only=True
+        runtime_nvlink_only=True
+        fast_path=True
+        fallback=False
+    ranks 0-7:
+        dispatch correctness ok
+
+4. 2 卡，128 tokens，dispatch + combine 端到端
+
+    CUDA_VISIBLE_DEVICES=0,1 MASTER_PORT=8570 python \
+      /output/Mooncake/mooncake-wheel/tests/bench_mooncake_ep_high_batch.py \
+      --num-processes 2 \
+      --num-tokens 128 \
+      --hidden 7168 \
+      --num-topk 8 \
+      --num-experts 256 \
+      --check \
+      --check-tol 1e-4 \
+      --num-warmups 1 \
+      --num-tests 2
+
+关键结果：
+
+    ranks 0-1:
+        wrapper_nvlink_only=True
+        runtime_nvlink_only=True
+        fast_path=True
+        fallback=False
+
+    rank 0:
+        fast_path=True, tokens=128, hidden=7168, topk=8, experts=256, ranks=2
+
+    无 correctness assertion。
+
+5. 2 卡，512 tokens，dispatch + combine 端到端
+
+    CUDA_VISIBLE_DEVICES=0,1 MASTER_PORT=8571 python \
+      /output/Mooncake/mooncake-wheel/tests/bench_mooncake_ep_high_batch.py \
+      --num-processes 2 \
+      --num-tokens 512 \
+      --hidden 7168 \
+      --num-topk 8 \
+      --num-experts 256 \
+      --check \
+      --check-tol 1e-4 \
+      --num-warmups 1 \
+      --num-tests 2
+
+关键结果：
+
+    Allocating buffer size: 304.09 MB, MC_EP_TRANSPORT=nvlink_only
+    rank 0:
+        fast_path=True, tokens=512, hidden=7168, topk=8, experts=256, ranks=2
+
+    无 correctness assertion。
+
+6. 8 卡，128 tokens，dispatch + combine 端到端
+
+    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 MASTER_PORT=8572 python \
+      /output/Mooncake/mooncake-wheel/tests/bench_mooncake_ep_high_batch.py \
+      --num-processes 8 \
+      --num-tokens 128 \
+      --hidden 7168 \
+      --num-topk 8 \
+      --num-experts 256 \
+      --check \
+      --check-tol 1e-4 \
+      --num-warmups 1 \
+      --num-tests 2
+
+关键结果：
+
+    Allocating buffer size: 304.09 MB, MC_EP_TRANSPORT=nvlink_only
+    ranks 0-7:
+        wrapper_nvlink_only=True
+        runtime_nvlink_only=True
+        fast_path=True
+        fallback=False
+
+    rank 0:
+        fast_path=True, tokens=128, hidden=7168, topk=8, experts=256, ranks=8
+
+    无 correctness assertion。
+
+
+十、当前性能预期
+
+这一版不应该被当作最终性能结果。
+
+原因：
+
+    1. pack kernel 每个 topk selection 由单线程复制 hidden。
+       hidden=7168 时单线程循环复制 896 个 int4，带宽利用很差。
+
+    2. count 和 fill 都扫描每个 peer 的 max_messages_per_dst。
+       即使实际 message 少，也会按上限 grid 启动。
+
+    3. count/fill 两遍读取 peer staging。
+
+    4. 输出仍然是旧 packed_recv_x 全展开形状。
+       high-batch 下最终需要 compact layout。
+
+    5. combine 已经实现 correctness-first 版本，但用了 float atomicAdd，
+       并且每条 message 单线程循环 hidden，因此吞吐远低于目标。
+
+当前测试中打印出的 dispatch+combine GB/s 只能用来确认代码路径跑通，
+不能作为优化结论。
+
+
+十一、下一步建议
+
+优先级 1：扩大 correctness 覆盖。
+
+    8 卡 tokens=512 dispatch+combine check
+    8 卡 tokens=4096 dispatch+combine smoke
+
+优先级 2：dispatch 性能化。
+
+    把单线程 payload copy 改成 block/vectorized copy。
+    每个 message 用多个线程复制 hidden。
+    避免两遍扫描 peer staging。
+    让 count/prefix/copy 更接近 DeepEP normal dispatch 的分桶思路。
+
+优先级 3：compact recv layout。
+
+    当前 packed_recv_x 对外形状还没有解决 high-batch 显存浪费问题。
+    后续应该逐步让内部 buffer 和外部 x 都按实际 recv selections 表达。
+
+优先级 4：combine 性能化。
+
+    避免 float atomicAdd 全 hidden 维逐元素累加。
+    尝试按 token/topk 分配 block，向量化 payload 读取与 reduce。
+    逐步接近 DeepEP intranode normal combine 的分桶/规约思路。
+
+
+十二、2026-06-19 追加验证与一次负优化实验记录
+
+1. 清理后的 8 卡 512 tokens correctness/timing
+
+在删除未使用的 vectorized 实验 kernel 后，重新编译并运行：
+
+    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 MASTER_PORT=8582 python \
+      /output/Mooncake/mooncake-wheel/tests/bench_mooncake_ep_high_batch.py \
+      --num-processes 8 \
+      --num-tokens 512 \
+      --hidden 7168 \
+      --num-topk 8 \
+      --num-experts 256 \
+      --check \
+      --check-tol 1e-4 \
+      --num-warmups 1 \
+      --num-tests 2
+
+关键结果：
+
+    ranks 0-7:
+        wrapper_nvlink_only=True
+        runtime_nvlink_only=True
+        fast_path=True
+        fallback=False
+
+    rank 0:
+        fast_path=True, tokens=512, hidden=7168, topk=8, experts=256, ranks=8
+
+    dispatch + combine bandwidth:
+        大约 17.19 - 17.37 GB/s
+        rank 0 avg_t = 6768.13 us
+
+    无 correctness assertion。
+
+结论：
+
+    当前 correctness-first 主路径在 8 卡 512 tokens 下稳定。
+    删除实验残留 kernel 不影响功能。
+
+2. 8 卡 4096 tokens smoke
+
+运行：
+
+    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 MASTER_PORT=8584 python \
+      /output/Mooncake/mooncake-wheel/tests/bench_mooncake_ep_high_batch.py \
+      --num-processes 8 \
+      --num-tokens 4096 \
+      --hidden 7168 \
+      --num-topk 8 \
+      --num-experts 256 \
+      --check \
+      --check-tol 1e-4 \
+      --num-warmups 0 \
+      --num-tests 2
+
+关键结果：
+
+    Allocating buffer size: 7650.41 MB, MC_EP_TRANSPORT=nvlink_only
+
+    ranks 0-7:
+        wrapper_nvlink_only=True
+        runtime_nvlink_only=True
+        fast_path=True
+        fallback=False
+
+    rank 0:
+        fast_path=True, tokens=4096, hidden=7168, topk=8, experts=256, ranks=8
+
+    dispatch + combine bandwidth:
+        大约 22.09 - 29.27 GB/s
+        rank 0 avg_t = 41480.90 us
+
+    无 correctness assertion。
+
+结论：
+
+    当前 nvlink_only BF16 dispatch + combine 已经能跑 8 卡 4096 tokens smoke。
+    但这仍不是可接受的最终 high-batch 性能。
+    单 rank buffer hint 已经达到 7650.41 MB，说明旧 packed layout 在 high-batch 下显存压力很明显。
+
+3. 一次不保留的 vectorized/block-per-message 实验
+
+尝试过把 payload copy 改成：
+
+    每条 message 一个 CUDA block。
+    block 内多线程按 int4 向量复制 hidden payload。
+
+短测现象：
+
+    2 卡 128 tokens 场景有提升，曾看到约 54 GB/s。
+    8 卡 512 tokens 场景明显变慢，降到约 9 - 10 GB/s。
+
+判断：
+
+    这个方向在小规模 message 数下可以改善单线程复制 hidden 的问题，
+    但在 8 卡 topk/high-batch 场景会产生过多 block，
+    调度开销和同步/等待开销抵消甚至超过 payload copy 收益。
+
+处理：
+
+    该实验没有保留到主路径。
+    相关未使用 kernel 已从 mooncake_ep_nvlink_kernel.cu 删除。
+
+4. benchmark 脚本小修正
+
+发现：
+
+    ep_test_utils.bench() 会丢弃第一个 timing sample：
+
+        times = ...[1:]
+
+    因此 --num-tests 1 会导致空数组，
+    报 zero-size array to reduction operation minimum 错误。
+
+处理：
+
+    bench_mooncake_ep_high_batch.py 已加参数校验：
+
+        --num-tests must be >= 2 because bench() drops the first timing sample
+
+5. 下一步优化判断
+
+当前最重要的结论不是继续做单个 kernel 的局部向量化，
+而是要改数据组织和并行粒度：
+
+    1. 不要一条 message 一个 block。
+       后续应该让更少的 cooperative/persistent block 处理多条 message。
+
+    2. dispatch 需要更接近 DeepEP normal dispatch 的分桶路径。
+       先按 dst_rank/expert 统计和 prefix，再按 compact selection 连续搬运。
+
+    3. 尽快减少旧 packed_recv_x 全展开 layout 的影响。
+       当前显存随 num_local_experts * num_ranks * num_tokens * hidden 放大，
+       4096 tokens 已经需要 7.65 GB buffer hint，
+       后续 8192/16384 会更明显。
+
+    4. combine 是主要瓶颈之一。
+       现在使用 float atomicAdd 做逐 hidden reduce，
+       correctness 可以，但高吞吐不应该长期保留这个实现。
+
+阶段性结论：
+
+    Phase2 correctness 已经可以认为通过：
+        2 卡 128 / 512
+        8 卡 128 / 512
+        8 卡 4096 smoke
+
+    下一阶段应该进入 Phase3：
+        compact layout + batching copy/reduce，
+        而不是继续在旧 message-per-slot layout 上做零散微调。

@@ -1,0 +1,389 @@
+MooncakeEP 单机 NVLink/IPC 路径设计问题与尝试方案
+日期：2026-06-11
+位置：/output/docs/MooncakeEP_NVLink设计问题与尝试方案_2026-06-11.txt
+
+一、目标背景
+
+本次讨论的目标不是跨机 RDMA，也不是 low-latency 场景。
+
+目标是：
+  在单机 2 张 A800 上测试 MooncakeEP 的 high-batch 通信性能。
+
+期望的数据路径是：
+  GPU data buffer 走 CUDA IPC / NVLink P2P。
+  CPU/control/sync buffer 走 TCP 或本机进程间通信。
+
+也就是说，当前目标理论上不需要 RDMA。
+
+二、硬件与 CUDA 能力验证
+
+1. GPU 情况
+
+机器上有 2 张 GPU：
+  GPU 0: NVIDIA A800-SXM4-80GB
+  GPU 1: NVIDIA A800-SXM4-80GB
+
+2. NVLink 状态
+
+执行：
+  nvidia-smi nvlink --status
+
+结果：
+  每张 A800 都有 8 条 NVLink。
+  每条 Link 显示 25 GB/s。
+
+结论：
+  硬件 NVLink 存在，不是“机器没有 NVLink”。
+
+3. CUDA P2P 能力
+
+执行过 PyTorch 检查：
+  torch.cuda.can_device_access_peer(0, 1)
+  torch.cuda.can_device_access_peer(1, 0)
+
+结果：
+  can_device_access_peer(0,1)= True
+  can_device_access_peer(1,0)= True
+
+结论：
+  两张 GPU 之间 CUDA P2P 双向可用。
+
+4. CUDA IPC 能力
+
+写了一个纯 PyTorch multiprocessing CUDA IPC 探针：
+  /tmp/cuda_ipc_probe.py
+
+探针逻辑：
+  父进程在 GPU0 上创建 tensor，值为 123。
+  子进程设置 GPU1，接收父进程传来的 CUDA tensor。
+  子进程读取 GPU0 tensor 的值，并把第一个元素改成 456。
+  父进程再读原 tensor。
+
+结果：
+  子进程成功读到 123。
+  父进程最终读到 456。
+
+结论：
+  CUDA IPC / P2P 本身工作正常。
+
+三、运行环境问题
+
+关机重启后，默认运行环境路径发生变化，Mooncake Python extension 需要显式设置运行时库路径。
+
+当前能成功 import Mooncake EP 的关键环境：
+
+  LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libstdc++.so.6
+
+  LD_LIBRARY_PATH 至少包含：
+    /usr/lib/x86_64-linux-gnu
+    /output/local_abi0/usr/lib
+    /output/local/lib/x86_64-linux-gnu
+    /output/local/usr/lib/x86_64-linux-gnu
+    /output/Mooncake/mooncake-wheel/mooncake
+    /output/Mooncake/build_ep_abi0/mooncake-common
+    /output/Mooncake/build_ep_abi0/mooncake-integration
+    /usr/local/lib/python3.10/site-packages/torch/lib
+    /usr/local/cuda/lib64
+
+原因：
+  1. libnl-3.so.200 在 /output/local/lib/x86_64-linux-gnu。
+  2. ABI0 构建需要优先使用 /output/local_abi0/usr/lib 下的 glog/jsoncpp/gflags。
+  3. /usr/local/lib/libstdc++.so.6 版本偏老，缺 GLIBCXX_3.4.30，需要预加载 /usr/lib/x86_64-linux-gnu/libstdc++.so.6。
+
+四、已尝试的 Mooncake 运行路径
+
+1. MC_FORCE_TCP=1
+
+命令大意：
+
+  MC_FORCE_TCP=1 python test_mooncake_ep.py
+
+现象：
+  Mooncake transfer engine 日志显示：
+    Using TCP transport (MC_FORCE_TCP set)
+
+  初始化可以进入 EP buffer 阶段。
+  原始 full-size test_mooncake_ep.py 运行超过 16 分钟没有输出带宽结果。
+  GPU 一直 100%。
+
+后续用探针定位：
+  Mooncake CUDA group 的 dist.all_gather 在 MC_FORCE_TCP=1 下卡住。
+  CPU group barrier 能正常通过。
+
+结论：
+  TCP fallback 不是我们最终想测的路径。
+  当前 Mooncake CUDA collective 在 MC_FORCE_TCP=1 下也不可靠，不能作为 high-batch NVLink 测试路径。
+
+2. MC_INTRANODE_NVLINK=1
+
+命令大意：
+
+  MC_INTRANODE_NVLINK=1 python /tmp/mooncake_collective_probe.py
+
+日志显示：
+  Using TCP + Intra-Node NVLink transport (MC_INTRANODE_NVLINK set)
+
+说明：
+  Mooncake 确实尝试安装了 TCP + nvlink_intra 两种 transport。
+
+失败现象：
+
+  Corrupted segment descriptor ... protocol nvlink_intra ... buffer shm_name
+  Assertion `task.slice_count' failed.
+
+关键日志含义：
+  nvlink_intra 的 segment descriptor 里出现了 buffer.shm_name 为空的 buffer。
+  transfer_metadata.cpp 对 nvlink/nvlink_intra/hip/ubshmem 协议要求 shm_name 非空。
+  shm_name 为空导致 descriptor 被判定损坏。
+  随后 MultiTransport getTransferStatus 中 task.slice_count 为 0，触发 assert。
+
+结论：
+  Mooncake 确实进入了 NVLink intra 路径，但该路径在当前软件设计/注册逻辑下失败。
+  失败不是由硬件 NVLink 不存在导致的。
+
+五、源码设计链路分析
+
+1. TransferEngineImpl::registerLocalMemory()
+
+文件：
+  /output/Mooncake/mooncake-transfer-engine/src/transfer_engine_impl.cpp
+
+逻辑：
+  registerLocalMemory() 会把同一块内存注册到所有已安装 transport：
+
+  for (auto transport : multi_transports_->listTransports()) {
+      int ret = transport->registerLocalMemory(...);
+      if (ret < 0) return ret;
+  }
+
+含义：
+  如果同时安装 TCP 和 nvlink_intra，那么每块 buffer 都会被 TCP 和 nvlink_intra 各注册一次。
+  这里没有根据 buffer 是 CPU memory 还是 CUDA device memory 来选择 transport。
+
+2. MultiTransport::selectTransport()
+
+文件：
+  /output/Mooncake/mooncake-transfer-engine/src/multi_transport.cpp
+
+逻辑：
+  selectTransport() 根据 target segment descriptor 的 protocol 选择 transport：
+
+  auto proto = target_segment_desc->protocol;
+  transport = transport_map_[proto].get();
+
+含义：
+  选择 transport 时不看 source pointer 或 target address 所属 buffer 的内存类型。
+  它只看 target segment 的 protocol。
+
+3. IntraNodeNvlinkTransport::install()
+
+文件：
+  /output/Mooncake/mooncake-transfer-engine/src/transport/intranode_nvlink_transport/intranode_nvlink_transport.cpp
+
+逻辑：
+  安装 nvlink_intra 时，本地 segment 被标成：
+
+  desc->protocol = "nvlink_intra";
+
+含义：
+  远端看到这个 segment 后，会把发往这个 segment 的传输都交给 nvlink_intra。
+
+4. PG 后端初始化注册了 CPU 和 GPU buffer
+
+文件：
+  /output/Mooncake/mooncake-pg/src/mooncake_backend.cpp
+
+CUDA group 会注册 GPU send/recv buffer：
+  cudaMalloc(&send_buffer_[i], kBufferSize)
+  engine_->registerLocalMemory(send_buffer_[i], kBufferSize, location)
+
+同时也会注册 CPU sync region：
+  cpu_sync_send_region_[i] = new int32_t[kMaxNumRanks]{}
+  engine_->registerLocalMemory(cpu_sync_send_region_[i], ...)
+
+文件：
+  /output/Mooncake/mooncake-pg/src/p2p_proxy.cpp
+
+P2PProxy 也会注册：
+  CUDA P2P send/recv buffer
+  CPU/control send/recv region
+
+含义：
+  同一个 engine 里既有 GPU data buffer，也有 CPU/control/sync buffer。
+  如果 nvlink_intra 被安装，registerLocalMemory() 会把这些 CPU buffer 也送进 nvlink_intra 注册流程。
+
+六、当前设计问题总结
+
+核心问题：
+  Mooncake 当前的 TCP + Intra-Node NVLink 混合路径，没有在注册和传输选择阶段可靠地区分 CPU/control buffer 与 GPU/data buffer。
+
+具体表现：
+
+1. registerLocalMemory 粒度过粗
+   - 它把每块内存注册到所有已安装 transport。
+   - TCP 可以接受 CPU/GPU staging 语义。
+   - nvlink_intra 只应该处理 CUDA device memory，因为它依赖 cudaIpcGetMemHandle。
+   - CPU buffer 没有 CUDA IPC handle。
+
+2. target segment protocol 粒度过粗
+   - IntraNodeNvlinkTransport 把整个 segment 标成 nvlink_intra。
+   - MultiTransport 根据 segment protocol 选 transport。
+   - 如果 segment 内混有 CPU buffer 和 GPU buffer，那么只用一个 protocol 描述整个 segment 不够精细。
+
+3. CPU/control buffer 与 GPU/data buffer 混在同一个 engine/segment 里
+   - PG 后端必须有 CPU sync/control buffer。
+   - high-batch GPU data 希望走 NVLink。
+   - 当前设计没有清楚表达“CPU buffer 走 TCP，GPU buffer 走 NVLink”。
+
+4. 非 CUDA memory 的处理语义不清
+   - 原始 nvlink_intra 对非 cudaMemoryTypeDevice 返回 -1，会导致初始化阶段失败。
+   - 我之前临时改成 return 0，可以让初始化继续，但如果元数据/segment 仍被标成 nvlink_intra，就可能出现空 shm_name 或不完整 descriptor，后面崩溃。
+   - 所以单纯把错误吞掉不是根本修复。
+
+七、为什么它会这么写
+
+根据源码结构判断，这不是完全随手写错，而是设计演化中的缺口。
+
+可能的原始假设：
+
+1. 一个 engine 主要安装一种 transport。
+   例如只用 RDMA、只用 TCP、只用 NVLink/MNNVL。
+
+2. nvlink/nvlink_intra segment 里默认只有 CUDA IPC 可导出的 GPU buffer。
+
+3. 如果使用 multi-protocol，需要调用 ENABLE_MULTI_PROTOCOL 下的 mp_registerLocalMemory / mp_submitTransfer 之类接口做更精细的协议控制。
+
+但是当前 PG 后端普通 registerLocalMemory 路径没有使用这种精细协议控制。
+而 MC_INTRANODE_NVLINK=1 又安装了 TCP + nvlink_intra 两种 transport。
+这就导致 CPU buffer 也被 nvlink_intra 看见。
+
+所以问题不是“需要 RDMA”，而是：
+  TCP + nvlink_intra 混合模式缺少内存类型感知和协议分流。
+
+八、已经做过的临时修改
+
+1. /output/Mooncake/mooncake-wheel/mooncake/mooncake_ep_buffer.py
+
+临时加了：
+  如果 MC_FORCE_TCP 存在，则跳过 CUDA IPC/NVLink handle 交换，直接保持 fallback。
+
+目的：
+  避免 TCP fallback 下 Buffer.__init__ 仍然卡在 IPC handle all_gather/sync。
+
+效果：
+  Buffer 能创建出来。
+  但第一次 fallback dispatch 仍卡在 Mooncake CUDA all_gather。
+
+结论：
+  这个修改只解决了 TCP fallback 的一个初始化卡点，不解决 NVLink 设计问题。
+
+2. /output/Mooncake/mooncake-transfer-engine/src/transport/intranode_nvlink_transport/intranode_nvlink_transport.cpp
+
+之前临时把非 device memory 从 return -1 改成 return 0。
+
+目的：
+  避免 CPU buffer 注册到 nvlink_intra 时直接失败。
+
+现在的判断：
+  这个修改不是根本修复。
+  它可能让 CPU buffer 注册看起来成功，但没有 CUDA IPC handle，从而在后续 metadata/descriptor 阶段暴露为空 shm_name 或错误路径。
+
+九、可选修复方向
+
+方案 A：注册阶段按内存类型分协议
+
+目标：
+  CPU/control/sync buffer 只注册到 TCP。
+  CUDA device buffer 注册到 nvlink_intra，也可同时注册到 TCP 作为 fallback。
+
+可能改动点：
+  TransferEngineImpl::registerLocalMemory()
+  或 PG 层调用改成 ENABLE_MULTI_PROTOCOL 下的 mp_registerLocalMemory()
+
+优点：
+  概念清楚，符合实际硬件能力。
+  避免 CPU buffer 污染 nvlink_intra segment。
+
+风险：
+  需要确认普通 submitTransfer 路径是否也能按 buffer/protocol 正确选择。
+  如果只改注册，不改 selectTransport，仍可能因为 segment protocol 是 nvlink_intra 而把 CPU transfer 交给 nvlink_intra。
+
+方案 B：传输阶段按目标地址所属 buffer 选择协议
+
+目标：
+  target address 落在 GPU IPC buffer 区间时，走 nvlink_intra。
+  target address 落在 CPU/control buffer 区间时，走 TCP。
+
+可能改动点：
+  MultiTransport::selectTransport()
+  TransferMetadata / SegmentDesc 结构
+
+优点：
+  从根上解决“同一个 segment 里有不同类型 buffer”的问题。
+
+风险：
+  改动面比较大。
+  需要扩展 metadata 表达能力：每个 buffer 需要携带自己的 protocol 或 transport capability，而不是整个 segment 只有一个 protocol。
+
+方案 C：为 CPU backend 和 CUDA backend 分离 engine/segment
+
+目标：
+  CPU sync/control 使用单独 TCP segment。
+  CUDA data 使用单独 nvlink_intra segment。
+
+可能改动点：
+  mooncake-pg/src/mooncake_backend.cpp
+  mooncake-pg/src/p2p_proxy.cpp
+  backend 初始化与 rank/context 管理
+
+优点：
+  避免在一个 segment 内混合 CPU/GPU buffer。
+
+风险：
+  PG backend 结构可能假设一个 engine/localServerName/context，对现有逻辑侵入较深。
+
+方案 D：临时绕开 Mooncake CUDA collective，先测 EP NVLink kernel path
+
+目标：
+  不把时间花在 Mooncake backend 的 all_gather/fallback 上。
+  直接验证 EP Buffer 自己的 CUDA IPC/NVLink fast path。
+
+可能做法：
+  调整 test_mooncake_ep.py 或 Buffer.connect，让 EP buffer 自己完成 IPC handle 交换后使用 fast path。
+  避免使用 Mooncake backend 的 TCP fallback all_gather 作为性能路径。
+
+优点：
+  更贴近 high-batch EP 性能测试目标。
+
+风险：
+  需要确认 EP runtime 的 p2p_ipc_all_enabled_ 能正确打开。
+  需要避免 CPU/control buffer 的 nvlink_intra 注册问题影响 PG 初始化。
+
+十、当前建议
+
+1. 不建议先加 RDMA。
+
+理由：
+  目标是单机 NVLink high-batch。
+  硬件 NVLink/P2P/IPC 都已经验证正常。
+  当前失败点是 Mooncake 软件路径把 CPU/control buffer 和 GPU data buffer 混在 nvlink_intra segment/registration 里。
+
+2. 不建议继续只用 MC_FORCE_TCP。
+
+理由：
+  TCP 不是目标性能路径。
+  TCP 下 Mooncake CUDA collective 也会卡住。
+
+3. 后续应重点修 TCP + nvlink_intra 的协议分流。
+
+优先级建议：
+  先明确 PG 中哪些 buffer 是 CPU/control，哪些是 CUDA/data。
+  再决定采用方案 A、B 或 C。
+  最小安全方向是避免 CPU buffer 进入 nvlink_intra descriptor，同时保证 CPU transfer 仍有 TCP 可用。
+
+十一、一句话结论
+
+这台机器的 NVLink 和 CUDA IPC 是正常的。
+Mooncake 当前在无 RDMA、单机 NVLink high-batch 场景下的问题，是软件设计没有正确区分 CPU/control buffer 与 GPU/data buffer 的 transport 路径。
+RDMA 不是当前问题的根因，也不是当前测试的必要条件。
+

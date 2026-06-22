@@ -1,0 +1,297 @@
+MooncakeEP NVLink-only Phase 1 初始化记录
+日期：2026-06-19
+路径：/output/Mooncake
+
+一、本阶段目标
+==============
+
+本阶段只做 Phase 0/1：
+
+    让 MC_EP_TRANSPORT=nvlink_only 下的 MooncakeEP Buffer 初始化走一条干净的单机 CUDA IPC 路径。
+
+本阶段不做：
+
+    dispatch kernel
+    combine kernel
+    high-batch 性能测试
+    TransferEngine / PG 重构
+
+
+二、实现内容
+============
+
+1. C++ MooncakeEpBuffer 增加 nvlink_only 模式
+--------------------------------------------
+
+涉及文件：
+
+    /output/Mooncake/mooncake-ep/include/mooncake_ep_buffer.h
+    /output/Mooncake/mooncake-ep/src/mooncake_ep_buffer.cpp
+    /output/Mooncake/mooncake-ep/src/ep_py.cpp
+
+新增行为：
+
+    MC_EP_TRANSPORT=nvlink_only 时：
+        nvlink_only_ = true
+        use_fabric_mem_ = false
+        跳过 init_ibgda()
+        不分配 raddrs / rkeys / qp_devctxs
+        不创建 MR/QP
+        仍分配 gdr_buffer 作为 CUDA IPC workspace
+        仍分配 nvlink_available / ipc_peer_ptrs
+
+新增 pybind 方法：
+
+    Buffer.is_nvlink_only()
+
+use_fast_path() 语义：
+
+    nvlink_only 模式下 ibgda_disabled_ 为 true；
+    fast_path 由 p2p_ipc_all_enabled_ 决定。
+
+2. nvlink_only 下的 buffer size hint
+-----------------------------------
+
+get_ep_buffer_size_hint() 在 MC_EP_TRANSPORT=nvlink_only 时不再使用旧的 BufferPair 全量 layout。
+
+当前临时估算：
+
+    max_topk = 8
+    msg_bytes = align(hidden * sizeof(bf16) + sizeof(int4), 128)
+    max_messages = num_ranks * num_tokens * max_topk
+    size = 2 * max_messages * msg_bytes + 64 MiB metadata
+
+实测示例：
+
+    2 ranks, 512 tokens, hidden=7168:
+        304.09 MB / rank
+
+    8 ranks, 512 tokens, hidden=7168:
+        1015.02 MB / rank
+
+    8 ranks, 4096 tokens, hidden=7168:
+        7650.41 MB / rank
+
+这只是 Phase 1 workspace 估算，后续 dispatch/combine 实现时还会继续细化。
+
+3. Python Buffer connect 增加 nvlink_only 分支
+---------------------------------------------
+
+涉及文件：
+
+    /output/Mooncake/mooncake-wheel/mooncake/mooncake_ep_buffer.py
+
+新增行为：
+
+    self._nvlink_only = os.getenv("MC_EP_TRANSPORT") == "nvlink_only"
+
+    nvlink_only 模式下：
+        不调用 get_mr_info()
+        不交换 raddr/rkey
+        不调用 update_local_qpns()
+        不交换 QP/LID/GID
+        不调用 sync_ib/sync_roce
+        只交换 CUDA IPC handles
+
+4. IPC handle 交换方式
+----------------------
+
+考虑到历史文档中记录过：
+
+    MC_FORCE_TCP=1 下 Mooncake CUDA group all_gather 可能卡住。
+
+因此 nvlink_only 第一版没有使用 dist.all_gather 交换 IPC handle，而是使用单机文件 rendezvous：
+
+    默认目录：
+        /tmp/mooncake_ep_ipc
+
+    可配置：
+        MC_EP_IPC_RENDEZVOUS_DIR
+
+    子目录：
+        port_${MASTER_PORT}_size_${group_size}
+
+流程：
+
+    rank0 清理旧文件并写 ready
+    每个 rank 写 rank_${rank}.txt，内容是本 rank cudaIpcMemHandle 的 int32 展开
+    所有 rank 等待所有 rank_*.txt 出现
+    每个 rank 调用 runtime.sync_nvlink_ipc_handles()
+    每个 rank 写 opened_${rank}.txt
+    所有 rank 等待所有 opened_*.txt 出现
+
+最后一个 opened barrier 很重要：
+
+    cudaIpcOpenMemHandle 要求 owner process 仍然存活；
+    如果某个 rank 先初始化完成并退出，其他 rank 后打开它的 IPC handle 会报 invalid argument。
+
+5. benchmark 增加 init-only
+---------------------------
+
+涉及文件：
+
+    /output/Mooncake/mooncake-wheel/tests/bench_mooncake_ep_high_batch.py
+
+新增参数：
+
+    --init-only
+
+行为：
+
+    创建 Buffer 后打印：
+        wrapper_nvlink_only
+        runtime_nvlink_only
+        fast_path
+        fallback
+
+    如果 --init-only：
+        要求 MC_EP_TRANSPORT=nvlink_only
+        要求 runtime_nvlink_only=True
+        要求 fast_path=True
+        要求 fallback=False
+        不运行 dispatch/combine
+
+
+三、构建结果
+============
+
+构建命令：
+
+    env \
+      CPATH=/output/local/usr/include:/output/local/usr/include/x86_64-linux-gnu:/output/local/usr/include/jsoncpp \
+      LIBRARY_PATH=/output/local/usr/lib/x86_64-linux-gnu \
+      LD_LIBRARY_PATH=/output/local/usr/lib/x86_64-linux-gnu \
+      PATH=/output/local/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+      /output/local/usr/bin/cmake --build /output/Mooncake/build_ep_abi0 -j4
+
+结果：
+
+    构建成功。
+    EP extension 已 staging 到：
+        /output/Mooncake/build_ep_abi0/ep_pg_staging/ep_2_4_0.cpython-310-x86_64-linux-gnu.so
+
+
+四、验证结果
+============
+
+1. import / size hint 检查
+-------------------------
+
+命令要点：
+
+    MC_EP_TRANSPORT=nvlink_only
+    import mooncake.ep
+    检查 ep.Buffer 是否有 is_nvlink_only
+    检查 get_ep_buffer_size_hint
+
+结果：
+
+    has is_nvlink_only True
+    2 ranks, 512 tokens hint = 304087040
+    8 ranks, 4096 tokens hint = 7650410496
+
+2. 2 卡 init-only
+-----------------
+
+命令要点：
+
+    CUDA_VISIBLE_DEVICES=0,1
+    MC_FORCE_TCP=1
+    MC_EP_TRANSPORT=nvlink_only
+    --num-processes 2
+    --num-tokens 512
+    --init-only
+
+结果：
+
+    通过。
+
+关键输出：
+
+    Allocating buffer size: 304.09 MB, MC_EP_TRANSPORT=nvlink_only
+    [EP] Using NVLink-only transport on rank 0, skipping IBGDA initialization
+    [EP] Using NVLink-only transport on rank 1, skipping IBGDA initialization
+    [rank 0] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+    [rank 1] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+
+3. 8 卡 init-only
+-----------------
+
+命令要点：
+
+    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    MC_FORCE_TCP=1
+    MC_EP_TRANSPORT=nvlink_only
+    --num-processes 8
+    --num-tokens 512
+    --init-only
+
+结果：
+
+    通过。
+
+关键输出：
+
+    Allocating buffer size: 1015.02 MB, MC_EP_TRANSPORT=nvlink_only
+    所有 rank 打印：
+        [EP] Using NVLink-only transport on rank X, skipping IBGDA initialization
+        [rank X] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+
+4. 资源状态
+-----------
+
+验证后无 benchmark 残留进程。
+
+nvidia-smi 显示：
+
+    每张 GPU 约 2 MiB 占用
+    utilization 0%
+
+
+五、当前结论
+============
+
+Phase 1 已完成：
+
+    MC_EP_TRANSPORT=nvlink_only 下，MooncakeEP Buffer 可以在 2 卡和 8 卡环境完成初始化。
+    初始化阶段跳过 IBGDA/RDMA。
+    EP runtime 通过 CUDA IPC 打开所有 peer workspace。
+    runtime.use_fast_path() 为 true。
+    Python wrapper fallback 为 false。
+
+这说明后续可以开始 Phase 2：
+
+    在 nvlink_only backend 内实现 BF16 dispatch 最小版。
+
+
+六、下一步建议
+==============
+
+下一步不要直接复用旧 dispatch kernel。
+
+建议新增或重构：
+
+    nvlink_only dispatch path
+
+第一阶段 dispatch 目标：
+
+    2 卡 tokens=128/512 correctness
+    BF16 only
+    topk=8
+    num_experts=256
+    生成兼容旧接口的：
+        packed_recv_x
+        packed_recv_count
+        packed_recv_src_info
+        packed_recv_layout_range
+        handle
+
+建议实现顺序：
+
+    1. layout/count kernel 或 torch 原型
+    2. prefix offsets
+    3. pack/copy 到 peer workspace
+    4. build packed_recv_x
+    5. 2 卡 correctness
+
+combine 放到 dispatch correctness 之后。

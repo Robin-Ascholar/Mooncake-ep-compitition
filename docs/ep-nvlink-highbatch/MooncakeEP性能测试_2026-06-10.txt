@@ -1,0 +1,420 @@
+MooncakeEP 性能测试准备工作记录
+日期：2026-06-10
+保存位置：/output/docs/MooncakeEP_2026-06-10_工作记录.txt
+
+一、背景和约束
+
+1. 用户明确说明：这是云主机，只有 /output/ 目录下面的内容会持久保存；如果后续涉及安装，必须安装到 /output/ 下面。
+2. 本次工作严格围绕 /output/Mooncake、/output/local、/output/docs 等持久目录展开。
+3. 当前会话中，Codex 的受限沙箱有时会因为缺少 bubblewrap 报错：
+   thread 'main' panicked ... bubblewrap is unavailable
+   这不是 Mooncake 编译或运行本身的问题。遇到这种情况时，我对必要的只读命令或进程管理命令使用了提权执行。
+
+二、仓库和关键目录
+
+Mooncake 仓库：
+  /output/Mooncake
+
+用户已有文档：
+  /output/docs/配置Mooncake指令
+
+今天新写的工作记录：
+  /output/docs/MooncakeEP_2026-06-10_工作记录.txt
+
+持久化安装/依赖目录：
+  /output/local
+
+当前存在的构建目录：
+  /output/Mooncake/build_ep
+  /output/Mooncake/build_ep_abi0
+
+Python wheel/测试目录：
+  /output/Mooncake/mooncake-wheel
+
+三、找到的 MooncakeEP 测试文件
+
+主要测试入口：
+  /output/Mooncake/mooncake-wheel/tests/test_mooncake_ep.py
+
+辅助工具文件：
+  /output/Mooncake/mooncake-wheel/tests/ep_test_utils.py
+
+其它相关测试/脚本：
+  /output/Mooncake/mooncake-wheel/tests/ep_test_utils.py
+  /output/Mooncake/mooncake-wheel/tests/test_mooncake_ep.py
+  /output/Mooncake/scripts/tone_tests/scripts/test_epd_sglang.sh
+
+test_mooncake_ep.py 的核心行为：
+1. 使用 torch.multiprocessing.spawn 启动 2 个本地进程：
+     num_processes = 2
+     torch.multiprocessing.spawn(test_loop, args=(num_processes,), nprocs=num_processes)
+2. init_dist() 使用 mooncake backend 初始化 torch.distributed。
+3. 默认测试规模：
+     num_tokens = 128
+     hidden = 7168
+     num_topk = 8
+     num_experts = 288
+4. 测 dispatch/combine 正确性，包括 BF16、FP8、zero-copy、async/recv hook 等组合。
+5. 性能计时通过 ep_test_utils.py 里的 bench() 和 bench_kineto() 完成。
+6. 预期输出包括类似：
+     [rank X] Dispatch + combine bandwidth: ... GB/s, avg_t=... us, min_t=... us, max_t=... us
+     [rank X] Dispatch bandwidth: ... GB/s ... Combine bandwidth: ... GB/s ...
+
+四、环境检查
+
+做过的主要检查：
+
+1. 查看当前目录：
+     pwd
+
+2. 查看 /output 内容：
+     ls /output
+
+   看到的关键目录包括：
+     /output/DeepEP
+     /output/Mooncake
+     /output/docs
+     /output/local
+     /output/tools
+
+3. 查找 docs 目录：
+     find /output -maxdepth 3 -type d -name docs
+
+   结果：
+     /output/Mooncake/docs
+     /output/docs
+
+4. 查找 Mooncake 仓库：
+     find /output -maxdepth 3 -type d -name Mooncake
+
+   结果：
+     /output/Mooncake
+
+5. 查看 GPU/CUDA/Torch 环境：
+     nvidia-smi
+     nvcc --version
+     python -c "import torch; print('torch', torch.__version__); print('cuda_available', torch.cuda.is_available()); print('device_count', torch.cuda.device_count())"
+
+   结论：
+   - 机器有 CUDA/PyTorch 环境。
+   - Python 里 torch 可导入，CUDA 可用。
+   - 后续 EP 测试应继续使用同一套 Python/Torch 环境。
+
+五、依赖安装和持久化处理
+
+因为用户要求任何安装都必须保存在 /output 下面，本次处理依赖时采用了 /output/local 作为持久化本地前缀。
+
+确认到的本地依赖/工具：
+  /output/local/usr/bin/cmake
+  /output/local/usr/bin/ninja
+  /output/local/usr/lib/x86_64-linux-gnu/libjsoncpp.so.1.9.5
+  /output/local/usr/lib/x86_64-linux-gnu/libglog.so.0.4.0
+  /output/local/usr/lib/x86_64-linux-gnu/libunwind.so.8.0.1
+
+做过的相关命令/动作包括：
+
+1. 使用 apt-get download 下载依赖包，而不是直接安装到系统目录。
+2. 将需要的文件展开/放置到 /output/local 下。
+3. 使用 /output/local/usr/bin/cmake 和 /output/local/usr/bin/ninja 进行配置和构建。
+4. 修正 glog CMake target 中 libunwind 的路径，让它指向 /output/local 下的 libunwind：
+     perl -0pi -e 's#/usr/lib/x86_64-linux-gnu/libunwind\.so#/output/local/usr/lib/x86_64-linux-gnu/libunwind.so#g' /output/local/usr/lib/x86_64-linux-gnu/cmake/glog/glog-targets.cmake
+
+注意：
+  所有上述内容都位于 /output 下，关机后理论上仍保留。
+
+六、CMake 配置和构建
+
+主要构建目录：
+  /output/Mooncake/build_ep
+
+使用过的核心 CMake 配置命令大意如下：
+
+  env \
+    LD_LIBRARY_PATH=/output/local/usr/lib/x86_64-linux-gnu \
+    PATH=/output/local/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    /output/local/usr/bin/cmake \
+      -S /output/Mooncake \
+      -B /output/Mooncake/build_ep \
+      -G Ninja \
+      -DCMAKE_MAKE_PROGRAM=/output/local/usr/bin/ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_PREFIX_PATH=/output/local/usr \
+      -DCMAKE_LIBRARY_PATH=/output/local/usr/lib/x86_64-linux-gnu \
+      -DCMAKE_INCLUDE_PATH=/output/local/usr/include \
+      -DJSONCPP_INCLUDE_DIR=/output/local/usr/include/jsoncpp \
+      -DJSONCPP_LIBRARY=/output/local/usr/lib/x86_64-linux-gnu/libjsoncpp.so \
+      -DCMAKE_INSTALL_RPATH=/output/local/usr/lib/x86_64-linux-gnu \
+      -DUSE_CUDA=ON \
+      -DWITH_EP=ON \
+      -DUSE_INTRA_NVLINK=ON \
+      -DWITH_STORE=OFF \
+      -DWITH_STORE_RUST=OFF \
+      -DWITH_P2P_STORE=OFF \
+      -DUSE_ETCD=OFF \
+      -DSTORE_USE_ETCD=OFF \
+      -DWITH_METRICS=OFF \
+      -DBUILD_EXAMPLES=OFF \
+      -DBUILD_UNIT_TESTS=OFF \
+      -DTORCH_CUDA_ARCH_LIST=8.0
+
+主要构建命令：
+
+  env \
+    CPATH=/output/local/usr/include:/output/local/usr/include/x86_64-linux-gnu:/output/local/usr/include/jsoncpp \
+    LIBRARY_PATH=/output/local/usr/lib/x86_64-linux-gnu \
+    LD_LIBRARY_PATH=/output/local/usr/lib/x86_64-linux-gnu \
+    PATH=/output/local/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    /output/local/usr/bin/cmake --build /output/Mooncake/build_ep -j4
+
+当前 build_ep 中确认存在的产物：
+  /output/Mooncake/build_ep/mooncake-common/libasio.so
+  /output/Mooncake/build_ep/ep_pg_staging/ep_2_4_0.cpython-310-x86_64-linux-gnu.so
+  /output/Mooncake/build_ep/ep_pg_staging/pg_2_4_0.cpython-310-x86_64-linux-gnu.so
+  /output/Mooncake/build_ep/mooncake-integration/engine.cpython-310-x86_64-linux-gnu.so
+
+同时还存在 ABI0 构建目录：
+  /output/Mooncake/build_ep_abi0
+
+其中确认存在：
+  /output/Mooncake/build_ep_abi0/mooncake-common/libasio.so
+  /output/Mooncake/build_ep_abi0/ep_pg_staging/ep_2_4_0.cpython-310-x86_64-linux-gnu.so
+  /output/Mooncake/build_ep_abi0/ep_pg_staging/pg_2_4_0.cpython-310-x86_64-linux-gnu.so
+  /output/Mooncake/build_ep_abi0/mooncake-integration/engine.cpython-310-x86_64-linux-gnu.so
+
+七、Python 模块链接状态
+
+检查过 /output/Mooncake/mooncake-wheel/mooncake，里面有几个关键 .so 符号链接：
+
+  engine.so ->
+    /output/Mooncake/build_ep_abi0/mooncake-integration/engine.cpython-310-x86_64-linux-gnu.so
+
+  ep_2_4_0.cpython-310-x86_64-linux-gnu.so ->
+    /output/Mooncake/build_ep_abi0/ep_pg_staging/ep_2_4_0.cpython-310-x86_64-linux-gnu.so
+
+  pg_2_4_0.cpython-310-x86_64-linux-gnu.so ->
+    /output/Mooncake/build_ep_abi0/ep_pg_staging/pg_2_4_0.cpython-310-x86_64-linux-gnu.so
+
+这说明当前 Python 测试路径更偏向使用 build_ep_abi0 产物。
+
+做过的 import 检查命令：
+
+  env \
+    PYTHONPATH=/output/Mooncake/mooncake-wheel:/output/Mooncake/mooncake-wheel/tests \
+    LD_LIBRARY_PATH=/output/local/usr/lib/x86_64-linux-gnu:/output/Mooncake/mooncake-wheel/mooncake:/output/Mooncake/build_ep/mooncake-common:/output/Mooncake/build_ep/mooncake-integration:/usr/local/lib/python3.10/site-packages/torch/lib:/usr/local/cuda/lib64 \
+    python -c "import mooncake.pg; import mooncake.ep; from mooncake.mooncake_ep_buffer import Buffer; print('import ok', Buffer)"
+
+结果：
+  import ok，Buffer 可导入。
+
+八、源码修改摘要
+
+当前 Mooncake 仓库 git status 显示的修改：
+
+  M mooncake-ep/src/mooncake_ep_buffer.cpp
+  M mooncake-pg/include/mooncake_backend.h
+  M mooncake-pg/src/connection_poller.cpp
+  M mooncake-transfer-engine/src/transfer_engine_impl.cpp
+  M mooncake-transfer-engine/src/transport/intranode_nvlink_transport/intranode_nvlink_transport.cpp
+  ?? abi_shim/
+  ?? build_ep/
+  ?? build_ep_abi0/
+
+git diff --stat 摘要：
+
+  mooncake-ep/src/mooncake_ep_buffer.cpp              | 21 +++++++++++++++++++--
+  mooncake-pg/include/mooncake_backend.h              |  5 +++--
+  mooncake-pg/src/connection_poller.cpp               | 10 ++++++++++
+  mooncake-transfer-engine/src/transfer_engine_impl.cpp| 18 ++++++++++++++++--
+  intranode_nvlink_transport.cpp                      |  7 ++++---
+
+合计：
+  5 files changed, 52 insertions(+), 9 deletions(-)
+
+主要修改思路：
+
+1. mooncake-ep/src/mooncake_ep_buffer.cpp
+
+   问题/动机：
+   - 当前机器 CUDA headers 版本与源码里 fabric memory 相关 API 的要求存在不匹配风险。
+   - 原代码直接使用 Fabric Memory/MNNVL 相关 CUDA driver API 时，在 CUDA_VERSION 不够时可能编译失败。
+   - EP 初始化 IBGDA 时，如果找不到匹配 NIC，原逻辑直接 throw，会导致单机/无 IB 环境下测试无法继续。
+
+   修改：
+   - 增加编译期宏：
+       #if CUDA_VERSION >= 12030
+       #define MOONCAKE_EP_HAS_FABRIC_MEM 1
+       #else
+       #define MOONCAKE_EP_HAS_FABRIC_MEM 0
+       #endif
+   - supportFabricMem() 在 CUDA_VERSION < 12030 时直接返回 false。
+   - fabric memory 分配逻辑用 #if MOONCAKE_EP_HAS_FABRIC_MEM 包起来。
+   - 如果 use_fabric_mem_ 为 true 但编译期不支持，抛出明确错误：
+       "fabric memory requested but CUDA headers do not support it"
+   - init_ibgda() 找不到 device_name 对应设备时，不再直接 throw，而是：
+       LOG(WARNING) << "... disabling IBGDA";
+       ibv_free_device_list(dev_list);
+       return -1;
+
+   影响：
+   - 让非 MNNVL/非 IB 或 CUDA headers 不够新的环境可以走 cudaMalloc/fallback 路径。
+   - 避免测试因为找不到 NIC 直接崩掉。
+
+2. mooncake-pg/src/connection_poller.cpp
+
+   问题/动机：
+   - 这里也有同类 fabric memory 支持检测。
+
+   修改：
+   - 增加 MOONCAKE_PG_HAS_FABRIC_MEM 宏。
+   - CUDA_VERSION < 12030 时 supportFabricMem() 直接返回 false。
+
+   影响：
+   - 避免 PG 侧在不支持 fabric memory API 的 CUDA headers 下编译/运行出问题。
+
+3. mooncake-pg/include/mooncake_backend.h
+
+   修改：
+   - 增加：
+       #include <torch/version.h>
+   - getBackendOptions() 去掉 override。
+   - shutdown() 去掉 override。
+
+   影响/原因：
+   - 适配当前 PyTorch 版本中的 c10d::Backend 接口差异。
+   - 避免因为 override 签名不匹配导致编译失败。
+
+4. mooncake-transfer-engine/src/transfer_engine_impl.cpp
+
+   修改：
+   - 增加环境变量 MC_FORCE_TCP 的处理。
+   - 如果设置 MC_FORCE_TCP，就只安装 TCP transport，并记录：
+       "Using TCP transport (MC_FORCE_TCP set)"
+   - 如果设置 MC_INTRANODE_NVLINK，则现在先安装 TCP，再安装 nvlink_intra，并记录：
+       "Using TCP + Intra-Node NVLink transport (MC_INTRANODE_NVLINK set)"
+
+   影响/原因：
+   - 给无 IB/NVLink 不稳定环境一个明确的 TCP fallback 开关。
+   - MC_INTRANODE_NVLINK 场景保留 TCP，避免只装 nvlink_intra 后某些路径没有可用 transport。
+
+5. mooncake-transfer-engine/src/transport/intranode_nvlink_transport/intranode_nvlink_transport.cpp
+
+   修改：
+   - registerLocalMemory() 遇到非 cudaMemoryTypeDevice 时，不再报错返回 -1，而是直接 return 0。
+   - unregisterLocalMemory() 如果对应 base address 没注册过，直接 return 0。
+
+   影响/原因：
+   - 降低 CPU buffer 或未注册地址在 intra-node nvlink transport 下导致失败的概率。
+   - 更适合当前单机/测试环境中混合出现 CPU/GPU buffer 的情况。
+
+九、ABI0 shim
+
+当前存在：
+  /output/Mooncake/abi_shim/glog_abi0_flags.cpp
+  /output/Mooncake/abi_shim/libglog_abi0_flags.so
+
+用途判断：
+  这是为 ABI0 构建/运行兼容准备的 shim，当前 mooncake-wheel 里的 .so 链接也指向 build_ep_abi0，所以后续测试时要保留这个目录。
+
+十、已执行/尝试的测试
+
+测试文件位置：
+  /output/Mooncake/mooncake-wheel/tests/test_mooncake_ep.py
+
+测试运行所需环境变量大意：
+
+  PYTHONPATH=/output/Mooncake/mooncake-wheel:/output/Mooncake/mooncake-wheel/tests
+
+  LD_LIBRARY_PATH 至少应包含：
+    /output/local/usr/lib/x86_64-linux-gnu
+    /output/Mooncake/mooncake-wheel/mooncake
+    /output/Mooncake/build_ep_abi0/mooncake-common
+    /output/Mooncake/build_ep_abi0/mooncake-integration
+    /usr/local/lib/python3.10/site-packages/torch/lib
+    /usr/local/cuda/lib64
+
+可参考的运行命令：
+
+  cd /output/Mooncake/mooncake-wheel/tests
+
+  env \
+    PYTHONPATH=/output/Mooncake/mooncake-wheel:/output/Mooncake/mooncake-wheel/tests \
+    LD_LIBRARY_PATH=/output/local/usr/lib/x86_64-linux-gnu:/output/Mooncake/mooncake-wheel/mooncake:/output/Mooncake/build_ep_abi0/mooncake-common:/output/Mooncake/build_ep_abi0/mooncake-integration:/usr/local/lib/python3.10/site-packages/torch/lib:/usr/local/cuda/lib64 \
+    MC_FORCE_TCP=1 \
+    python test_mooncake_ep.py
+
+今天的运行状态：
+1. 已经启动过 test_mooncake_ep.py。
+2. 因用户要求“今天先做到这里，下机”，没有等待它跑出最终性能结果。
+3. 后续 ps -ef 发现遗留测试进程：
+     PID 26084: python test_mooncake_ep.py
+     PID 26107: resource_tracker
+     PID 26108: multiprocessing worker
+     PID 26109: multiprocessing worker
+4. 已执行：
+     kill 26084 26107 26108 26109
+5. 再次 ps -ef 确认这些 MooncakeEP 测试进程已经不存在。
+
+因此：今天还没有得到可记录的最终 EP 性能数值；目前完成的是“能导入、能构建、找到测试入口、修了一批环境兼容问题，并启动过测试但未等完”的阶段。
+
+十一、今天遇到的主要问题和处理思路
+
+1. 依赖不能装到系统目录
+   - 按用户要求，转为使用 /output/local。
+   - CMake/Ninja/jsoncpp/glog/libunwind 等都放到 /output/local。
+
+2. CMake 查找依赖路径
+   - 用 CMAKE_PREFIX_PATH、CMAKE_LIBRARY_PATH、CMAKE_INCLUDE_PATH、JSONCPP_INCLUDE_DIR、JSONCPP_LIBRARY 显式指定 /output/local。
+   - 修正 glog CMake target 中 libunwind 的绝对路径。
+
+3. CUDA fabric memory API 兼容性
+   - 用 CUDA_VERSION >= 12030 编译期开关保护。
+   - 低版本 headers 下不走 fabric memory。
+
+4. PyTorch c10d Backend 接口差异
+   - mooncake_backend.h 中移除两个 override，加入 torch/version.h。
+
+5. 无 IB 或找不到 NIC
+   - EP buffer 初始化 IBGDA 时，不再因找不到 NIC 直接 throw。
+   - transfer engine 增加 MC_FORCE_TCP，便于后续强制 TCP 跑通测试。
+
+6. NVLink transport 对非 device memory 过于严格
+   - 非 cudaMemoryTypeDevice 直接跳过注册，减少测试环境下失败。
+
+十二、后续建议
+
+下次继续时，建议按这个顺序：
+
+1. 先确认 Python import 仍然正常：
+
+   env \
+     PYTHONPATH=/output/Mooncake/mooncake-wheel:/output/Mooncake/mooncake-wheel/tests \
+     LD_LIBRARY_PATH=/output/local/usr/lib/x86_64-linux-gnu:/output/Mooncake/mooncake-wheel/mooncake:/output/Mooncake/build_ep_abi0/mooncake-common:/output/Mooncake/build_ep_abi0/mooncake-integration:/usr/local/lib/python3.10/site-packages/torch/lib:/usr/local/cuda/lib64 \
+     python -c "import mooncake.pg; import mooncake.ep; from mooncake.mooncake_ep_buffer import Buffer; print('import ok', Buffer)"
+
+2. 再从 tests 目录运行：
+
+   cd /output/Mooncake/mooncake-wheel/tests
+
+   env \
+     PYTHONPATH=/output/Mooncake/mooncake-wheel:/output/Mooncake/mooncake-wheel/tests \
+     LD_LIBRARY_PATH=/output/local/usr/lib/x86_64-linux-gnu:/output/Mooncake/mooncake-wheel/mooncake:/output/Mooncake/build_ep_abi0/mooncake-common:/output/Mooncake/build_ep_abi0/mooncake-integration:/usr/local/lib/python3.10/site-packages/torch/lib:/usr/local/cuda/lib64 \
+     MC_FORCE_TCP=1 \
+     python test_mooncake_ep.py
+
+3. 如果 TCP 能跑通，再尝试去掉 MC_FORCE_TCP，或者设置 MC_INTRANODE_NVLINK=1 观察 NVLink 路径。
+
+4. 如果要做性能对比，建议分别记录：
+   - MC_FORCE_TCP=1 的 Dispatch + combine bandwidth
+   - MC_INTRANODE_NVLINK=1 的 Dispatch + combine bandwidth
+   - 默认环境变量下的表现
+
+5. 注意 test_mooncake_ep.py 默认跑 2 个进程，占用 GPU。长时间没输出时先用 ps -ef 和 nvidia-smi 看是否仍在运行，不要直接判断为失败。
+
+十三、关机前状态
+
+1. 重要文件均在 /output 下。
+2. Mooncake 仓库有未提交源码修改和未跟踪构建产物。
+3. 主要源码修改没有被回滚。
+4. test_mooncake_ep.py 遗留进程已终止。
+5. 当前没有记录到最终性能 benchmark 数值，下次需要重新运行测试获取。
+

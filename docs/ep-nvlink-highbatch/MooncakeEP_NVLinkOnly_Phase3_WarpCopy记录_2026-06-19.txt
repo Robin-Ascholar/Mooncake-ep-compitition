@@ -1,0 +1,1656 @@
+MooncakeEP NVLink-only Phase3 Warp Copy 记录
+时间：2026-06-19 12:43 UTC
+
+
+一、本阶段目标
+
+Phase2 已经完成 correctness-first 的 BF16 dispatch + combine：
+
+    2 卡 128 / 512 correctness 通过
+    8 卡 128 / 512 correctness 通过
+    8 卡 4096 smoke correctness 通过
+
+但 Phase2 的核心问题是：
+
+    每条 message 的 hidden payload 由单线程循环复制。
+    hidden=7168 BF16 时，每条 message 约 14KB。
+    单线程复制 896 个 int4，GPU 并行度和带宽利用都很差。
+
+Phase3 第一刀的目标不是改接口，也不是马上改 compact layout，
+而是在当前旧 packed shape 下，把最明显的 payload copy/reduce 串行瓶颈去掉。
+
+
+二、实现选择
+
+之前尝试过：
+
+    每条 message 一个 CUDA block。
+    block 内多线程复制 hidden payload。
+
+这个方向在 2 卡 128 tokens 下有提升，
+但 8 卡 512 tokens 退化到约 9 - 10 GB/s。
+原因是 block 数随 message 数爆炸，调度开销过大。
+
+本阶段改成：
+
+    固定上限 block 数。
+    每个 block 8 个 warp。
+    每个 warp 处理一条 message 或 slot。
+    每个 warp 的 32 个 lane 分摊 hidden 维 int4 copy 或 atomic reduce。
+    使用 grid-stride loop 让固定数量 warp 覆盖所有 message。
+
+关键常量：
+
+    kWarpSize = 32
+    kWarpsPerBlock = 8
+    kNvlinkCopyThreads = 256
+    kMaxCopyBlocks = 512
+
+grid 选择：
+
+    copy_blocks_for_items(items):
+        ceil(items / 8)，但最多 512 个 block
+
+这样避免了“一条 message 一个 block”的调度爆炸，
+同时也避免了 Phase2 的“一个线程复制整条 hidden”。
+
+
+三、改动范围
+
+只改了：
+
+    /output/Mooncake/mooncake-ep/src/mooncake_ep_nvlink_kernel.cu
+
+没有改：
+
+    Python Buffer 对外接口
+    C++ dispatch/combine 函数签名
+    handle 结构
+    packed_recv_x 外部 shape
+    RDMA / low-latency path
+
+接口仍保持：
+
+    recv_x, recv_count, handle, event, hook = buffer.dispatch(...)
+    combined_x, event, hook = buffer.combine(...)
+
+
+四、具体 kernel 变化
+
+1. pack_local_messages_kernel
+
+旧逻辑：
+
+    一个 thread 处理一个 topk selection。
+    该 thread 写 header，并循环复制 hidden payload。
+
+新逻辑：
+
+    一个 warp 处理一个 topk selection。
+    lane 0 做 atomicAdd(send_counts) 和 header 写入。
+    msg_idx 用 __shfl_sync 广播给同 warp 其他 lane。
+    32 个 lane 分摊 int4 payload copy。
+
+2. fill_recv_messages_kernel
+
+旧逻辑：
+
+    一个 thread 处理一个收到的 message。
+    该 thread 做 write offset atomicAdd、src_info 写入、hidden payload copy。
+
+新逻辑：
+
+    一个 warp 处理一个收到的 message。
+    lane 0 做 write offset atomicAdd 和 src_info 写入。
+    dst_token 用 __shfl_sync 广播。
+    32 个 lane 分摊 peer staging 到 packed_recv_x 的 int4 copy。
+
+3. pack_combine_messages_kernel
+
+旧逻辑：
+
+    一个 thread 处理一个 packed slot。
+    有效 slot 才写入 combine staging。
+    该 thread 循环复制 hidden payload。
+
+新逻辑：
+
+    一个 warp 处理一个 packed slot。
+    lane 0 做 atomicAdd(send_counts) 和 header 写入。
+    32 个 lane 分摊 expert output payload copy。
+
+4. reduce_combine_messages_kernel
+
+旧逻辑：
+
+    一个 thread 处理一条 combine message。
+    该 thread 循环 hidden，逐元素 atomicAdd 到 combined_accum。
+
+新逻辑：
+
+    一个 warp 处理一条 combine message。
+    每个 lane 处理 hidden 中的一部分元素。
+    仍然使用 float atomicAdd，保证 correctness。
+
+注意：
+
+    combine 的算法本质还没有改。
+    它只是把逐 hidden 的串行循环拆给 warp lane。
+    后续仍需要更系统的 combine reduce 优化。
+
+
+五、编译结果
+
+编译命令：
+
+    env \
+      CPATH=/output/local/usr/include:/output/local/usr/include/x86_64-linux-gnu:/output/local/usr/include/jsoncpp \
+      LIBRARY_PATH=/output/local/usr/lib/x86_64-linux-gnu \
+      LD_LIBRARY_PATH=/output/local/usr/lib/x86_64-linux-gnu \
+      PATH=/output/local/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+      /output/local/usr/bin/cmake --build /output/Mooncake/build_ep_abi0 -j4
+
+结果：
+
+    编译通过。
+    只有 verbs.h 的系统头文件 deprecated enum warning。
+
+
+六、正确性与性能结果
+
+1. 2 卡 128 tokens
+
+命令：
+
+    CUDA_VISIBLE_DEVICES=0,1 MASTER_PORT=8585 python \
+      /output/Mooncake/mooncake-wheel/tests/bench_mooncake_ep_high_batch.py \
+      --num-processes 2 \
+      --num-tokens 128 \
+      --hidden 7168 \
+      --num-topk 8 \
+      --num-experts 256 \
+      --check \
+      --check-tol 1e-4 \
+      --num-warmups 1 \
+      --num-tests 2
+
+结果：
+
+    ranks 0-1:
+        wrapper_nvlink_only=True
+        runtime_nvlink_only=True
+        fast_path=True
+        fallback=False
+
+    dispatch + combine bandwidth:
+        rank 0: 46.86 GB/s, avg_t = 626.50 us
+        rank 1: 46.55 GB/s, avg_t = 630.75 us
+
+    correctness 通过。
+
+2. 8 卡 512 tokens
+
+命令：
+
+    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 MASTER_PORT=8586 python \
+      /output/Mooncake/mooncake-wheel/tests/bench_mooncake_ep_high_batch.py \
+      --num-processes 8 \
+      --num-tokens 512 \
+      --hidden 7168 \
+      --num-topk 8 \
+      --num-experts 256 \
+      --check \
+      --check-tol 1e-4 \
+      --num-warmups 1 \
+      --num-tests 2
+
+结果：
+
+    ranks 0-7:
+        wrapper_nvlink_only=True
+        runtime_nvlink_only=True
+        fast_path=True
+        fallback=False
+
+    dispatch + combine bandwidth:
+        大约 41.41 - 44.52 GB/s
+        rank 0: 41.41 GB/s, avg_t = 2836.35 us
+
+    correctness 通过。
+
+对比 Phase2：
+
+    Phase2 8 卡 512 tokens 约 17.2 - 17.4 GB/s。
+    Phase3 warp copy 后约 41.4 - 44.5 GB/s。
+
+结论：
+
+    固定 block + warp-per-message 解决了 Phase2 单线程 payload copy 的主要瓶颈。
+    也没有复现之前 block-per-message 的 8 卡退化。
+
+3. 8 卡 4096 tokens
+
+命令：
+
+    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 MASTER_PORT=8587 python \
+      /output/Mooncake/mooncake-wheel/tests/bench_mooncake_ep_high_batch.py \
+      --num-processes 8 \
+      --num-tokens 4096 \
+      --hidden 7168 \
+      --num-topk 8 \
+      --num-experts 256 \
+      --check \
+      --check-tol 1e-4 \
+      --num-warmups 0 \
+      --num-tests 2
+
+结果：
+
+    Allocating buffer size: 7650.41 MB, MC_EP_TRANSPORT=nvlink_only
+
+    ranks 0-7:
+        wrapper_nvlink_only=True
+        runtime_nvlink_only=True
+        fast_path=True
+        fallback=False
+
+    dispatch + combine bandwidth:
+        大约 39.23 - 46.41 GB/s
+        rank 0: 45.74 GB/s, avg_t = 20540.22 us
+
+    correctness 通过。
+
+对比 Phase2：
+
+    Phase2 8 卡 4096 tokens 约 22.09 - 29.27 GB/s。
+    Phase3 warp copy 后约 39.23 - 46.41 GB/s。
+
+结论：
+
+    high-batch smoke 下也有明显提升。
+    但 buffer hint 仍然是 7650.41 MB，旧 packed layout 的显存问题没有解决。
+
+
+七、profile 情况
+
+尝试运行 8 卡 512 tokens Kineto profile：
+
+    --profile --profile-tests 3
+
+普通 timing 已输出：
+
+    大约 39.53 - 44.00 GB/s
+
+但 Kineto profile 阶段长时间没有结束，随后清理了 benchmark 父进程。
+
+判断：
+
+    8 个进程同时使用 Kineto profile 的开销和稳定性较差。
+    后续如果要拆 dispatch/combine 细节，建议改成：
+
+        1. 只在 rank 0 profile。
+        2. 或者在 C++/Python 层用 CUDA event 分别包 dispatch 和 combine。
+        3. 或者增加简单的 per-phase benchmark，不依赖 Kineto。
+
+
+八、当前瓶颈判断
+
+Phase3 第一刀以后，主要瓶颈预计从“单线程复制 hidden”转移到：
+
+    1. 旧 packed_recv_x layout。
+       shape 仍是：
+
+           [num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank, hidden]
+
+       4096 tokens 单 rank buffer hint 已经 7.65 GB。
+       8192 / 16384 tokens 会更重。
+
+    2. count/fill 两遍扫描 peer staging。
+       dispatch 仍然先 count，再 build layout，再 fill。
+       这不是 DeepEP-style compact dispatch。
+
+    3. combine 仍然使用 float atomicAdd。
+       warp lane 分摊以后快了很多，
+       但算法还是 correctness-first，不是最终 high-throughput reduce。
+
+    4. staging message 仍带 header，并按 dst_rank 固定槽位组织。
+       后续应按 compact selection / expert bucket 表达真实 message 数。
+
+
+九、下一步建议
+
+Phase3 后续不要继续只调 kMaxCopyBlocks 这类小参数。
+更有价值的方向是：
+
+    1. 增加 per-phase timing。
+       先明确 dispatch 和 combine 各自耗时。
+
+    2. compact dispatch layout。
+       把内部 staging 从 max slot layout 逐步改成实际 selection 数。
+
+    3. 合并 count + fill 的数据访问。
+       目前 peer staging 被读两遍，后续可考虑在同一 traversal 中产生局部 compact 信息。
+
+    4. 重写 combine reduce。
+       目标是减少 float atomicAdd，按 token/topk 或 expert bucket 做更连续的 reduce。
+
+阶段性结论：
+
+    Phase3 warp-per-message 第一版有效。
+    correctness 保持通过。
+    8 卡 512 tokens 从约 17 GB/s 提升到约 41 - 44 GB/s。
+    8 卡 4096 tokens 从约 22 - 29 GB/s 提升到约 39 - 46 GB/s。
+    下一阶段要继续接近 DeepEP，就必须处理 compact layout 和 combine reduce。
+
+
+十、2026-06-19 12:51 UTC 追加：phase timing 与 combine bucket 优化
+
+1. 增加 phase timing
+
+背景：
+
+    8 卡 Kineto profile 会卡住，并且曾留下孤儿子进程占满 GPU。
+    后续性能判断不能依赖 Kineto。
+
+处理：
+
+    在 bench_mooncake_ep_high_batch.py 中增加：
+
+        --phase-timing
+
+    它使用 CUDA event 分别统计：
+
+        dispatch 时间
+        combine 时间
+        dispatch + combine total 时间
+
+注意：
+
+    phase timing 会在 dispatch 和 combine 之间插入同步，
+    因此它适合看 dispatch/combine 相对比例，
+    不适合替代普通 end-to-end timing 作为最终带宽。
+
+2. 清理 profile 孤儿进程
+
+发现：
+
+    之前中断 8 卡 Kineto profile 时只杀掉了父进程，
+    8 个 multiprocessing 子进程仍在运行，
+    导致所有 GPU 100% utilization，
+    后续 2 卡测试一度错误降到约 5 GB/s。
+
+处理：
+
+    清理 orphan 子进程后，GPU utilization 和显存恢复正常。
+
+结论：
+
+    之后如果看到性能异常，先检查：
+
+        ps -eo pid,ppid,stat,cmd | grep bench_mooncake_ep_high_batch
+        nvidia-smi
+
+3. phase timing 结果
+
+2 卡 128 tokens：
+
+    dispatch + combine:
+        rank 0: 46.82 GB/s, avg_t = 627.07 us
+
+    phase timing:
+        dispatch = 166.21 us, 88.32 GB/s
+        combine  = 477.30 us, 30.76 GB/s
+        total    = 652.10 us, 45.02 GB/s
+
+结论：
+
+    2 卡小规模下 combine 明显更重。
+
+8 卡 512 tokens，warp-copy 第一版、bucket 优化前：
+
+    dispatch + combine:
+        大约 40.33 - 42.65 GB/s
+
+    phase timing:
+        total 大约 2.76 - 2.87 ms
+        dispatch 大约 0.62 - 1.33 ms
+        combine 大约 1.53 - 2.13 ms
+
+结论：
+
+    combine 仍偏重，dispatch 存在 rank 间波动。
+
+8 卡 4096 tokens，warp-copy 第一版、bucket 优化前：
+
+    dispatch + combine:
+        大约 39.71 - 41.12 GB/s
+
+    phase timing:
+        phase total 因中间同步被拉慢到约 29 ms，
+        但可以看到 dispatch/combine 都还有明显占比。
+
+结论：
+
+    high-batch 下单纯看 phase total 不如普通 end-to-end timing。
+    phase timing 的主要价值是定位瓶颈，不是报最终带宽。
+
+4. combine staging bucket-count 优化
+
+问题：
+
+    pack_combine_messages_kernel 原来扫描：
+
+        num_local_experts * num_ranks * num_max_dispatch_tokens_per_rank
+
+    每个 slot 都要读 layout_range 判断是否有效。
+    这会扫大量空 slot。
+
+优化：
+
+    改成每个 local_expert / src_rank bucket 一个 block。
+    每个 block 读取该 bucket 的 layout_range：
+
+        begin = range >> 32
+        count = range & 0xffffffff
+
+    然后只遍历：
+
+        offset_in_src = 0 .. count-1
+
+    每个 warp 仍处理一个真实 message。
+
+改动范围：
+
+    只改 mooncake_ep_nvlink_kernel.cu 的 pack_combine_messages_kernel
+    和对应 launch grid。
+
+不改变：
+
+    Python API
+    C++ API
+    handle layout
+    dispatch 路径
+    packed_recv_x 外部 shape
+
+5. bucket-count 优化后的测试结果
+
+2 卡 128 tokens：
+
+    correctness 通过。
+    dispatch + combine:
+
+        rank 0: 59.59 GB/s, avg_t = 492.67 us
+        rank 1: 58.39 GB/s, avg_t = 502.82 us
+
+对比 bucket 优化前：
+
+        rank 0 约 46.8 GB/s
+
+8 卡 512 tokens：
+
+    correctness 通过。
+    dispatch + combine:
+
+        大约 47.35 - 52.43 GB/s
+        rank 0: 51.34 GB/s, avg_t = 2287.36 us
+
+对比 bucket 优化前：
+
+        大约 41 - 44 GB/s
+
+8 卡 4096 tokens：
+
+    correctness 通过。
+    dispatch + combine:
+
+        大约 45.15 - 56.84 GB/s
+        rank 0: 56.30 GB/s, avg_t = 16687.07 us
+
+对比 bucket 优化前：
+
+        大约 39 - 46 GB/s
+
+6. bucket 优化后的 phase timing
+
+8 卡 512 tokens：
+
+    dispatch + combine:
+        大约 50.81 - 54.12 GB/s
+
+    phase timing:
+        total 大约 2.18 - 2.25 ms
+        dispatch 大约 0.63 - 1.28 ms
+        combine 大约 0.90 - 1.61 ms
+
+结论：
+
+    combine staging 扫空 slot 的开销被明显降低。
+    但 combine 仍有 rank 间波动，且 reduce 仍使用 float atomicAdd。
+
+7. 当前阶段结论
+
+到目前为止，NVLink-only high-batch path 的主要推进是：
+
+    Phase2 correctness-first:
+        8 卡 512 tokens 约 17 GB/s
+        8 卡 4096 tokens 约 22 - 29 GB/s
+
+    Phase3 warp-per-message:
+        8 卡 512 tokens 约 41 - 44 GB/s
+        8 卡 4096 tokens 约 39 - 46 GB/s
+
+    Phase3 combine bucket-count:
+        8 卡 512 tokens 约 47 - 52 GB/s
+        8 卡 4096 tokens 约 45 - 57 GB/s
+
+下一步建议：
+
+    1. 继续优化 dispatch 的 count/fill 两遍 peer staging 读取。
+    2. 或者开始设计真正 compact layout，减少 4096+ tokens 下的显存和访存放大。
+    3. combine reduce 的 float atomicAdd 后续仍需要替换，但现在短期收益已经不如刚才 bucket-count 那么低风险。
+
+
+八、2026-06-21 重启后恢复检查与 topk_pos 实验记录
+
+1. 恢复检查
+
+机器重启后重新检查：
+
+    8 张 A800 均空闲。
+    没有残留 bench_mooncake_ep_high_batch 进程。
+    ABI0 扩展 import 正常：
+        import mooncake.pg
+        import mooncake.ep
+        from mooncake.mooncake_ep_buffer import Buffer
+    /output/Mooncake/build_ep_abi0 可继续使用。
+
+恢复后先跑稳定基线：
+
+8 卡 512 tokens，phase timing 开启：
+
+    correctness 通过。
+    dispatch + combine 大约 49.77 - 52.77 GB/s
+    rank 0: 52.54 GB/s, avg_t = 2235.38 us
+
+8 卡 4096 tokens，phase timing 开启：
+
+    correctness 通过。
+    普通 end-to-end timing 大约 49.45 - 51.75 GB/s
+    rank 0: 50.46 GB/s, avg_t = 18618.69 us
+
+注意：
+
+    phase timing 下的 total 明显低于普通 end-to-end timing。
+    4096 tokens 时 phase total 约 33 - 35 GB/s，不能作为最终吞吐指标。
+    原因是分阶段测量引入额外同步/事件和独立 dispatch/combine 调用，主要用于定位，不用于最终报分。
+
+2. 实验性优化：保留 topk_pos 直接索引 topk_weights
+
+动机：
+
+    dispatch 的 pack_local_messages_kernel 已经知道每条 selection 的 topk_pos。
+    但 combine reduce 时，reduce_combine_messages_kernel 会对每条 combine message 扫一遍 num_topk：
+
+        for k in 0 .. num_topk-1:
+            if topk_idx[token, k] == expert_id:
+                weight += topk_weights[token, k]
+
+    num_topk=8 时这不是最大瓶颈，但理论上可以减少 combine reduce 的标量判断和 topk_idx 读取。
+
+尝试方案：
+
+    dispatch fill 阶段额外写 packed_recv_topk_pos。
+    Python wrapper 不改变对外 handle 形状，内部用 src_info.data_ptr() 缓存 topk_pos tensor。
+    combine pack 阶段把 topk_pos 写回 combine message header。
+    reduce 阶段优先用 topk_pos 直接读取 topk_weights。
+
+正确性：
+
+    2 卡 128 tokens + check_dispatch 通过。
+    8 卡 512 tokens + check 通过。
+    8 卡 4096 tokens + check 通过。
+
+性能结果：
+
+8 卡 512 tokens：
+
+    加 topk_pos tensor 且保留 memset 时：
+        rank 0 约 53.76 GB/s
+        多数 rank 约 50 - 54 GB/s
+        phase timing 没有稳定改善。
+
+    去掉 topk_pos tensor memset 后：
+        rank 0 约 50.77 GB/s
+        部分 rank 约 53 - 54 GB/s
+        波动较大。
+
+8 卡 4096 tokens：
+
+    去掉 memset 后：
+        rank 0 约 47.33 GB/s
+        多数 rank 约 46 - 50 GB/s
+        个别 rank 可到 58GB/s，但整体稳定性变差。
+
+结论：
+
+    topk_pos 直接索引 topk_weights 的收益不稳定，不保留。
+    原因很可能是新增 packed_recv_topk_pos tensor 带来的额外写入、缓存管理和内存流量，抵消甚至超过了减少 num_topk 扫描的收益。
+    当前 combine 的主要瓶颈仍不是 topk_idx 小循环，而是：
+
+        packed_recv_x 旧 layout 写放大
+        peer staging 两段搬运
+        combine reduce 的 float atomicAdd
+        rank 间负载/同步波动
+
+处理：
+
+    已撤回该实验性改动。
+    保持外部 handle 仍为 5 字段：
+
+        src_info
+        layout_range
+        num_max_dispatch_tokens_per_rank
+        hidden
+        num_experts
+
+    不改变 Python Buffer.dispatch / Buffer.combine 调用方式。
+
+3. 回退后的验证结果
+
+2 卡 128 tokens：
+
+    check + check_dispatch 通过。
+    rank 0: 57.25 GB/s, avg_t = 512.80 us
+    rank 1: 57.71 GB/s, avg_t = 508.77 us
+
+8 卡 512 tokens：
+
+    correctness 通过。
+    dispatch + combine 大约 52.46 - 53.29 GB/s
+    rank 0: 53.22 GB/s, avg_t = 2206.58 us
+
+8 卡 4096 tokens：
+
+    correctness 通过。
+    dispatch + combine 多数 rank 约 50 - 55 GB/s
+    rank 0: 52.38 GB/s, avg_t = 17935.36 us
+    rank 5 本次有一次 45.00 GB/s 波动，后续应多轮测试确认是否为负载不均或单次运行噪声。
+
+4. 下一阶段判断
+
+这个负实验说明：
+
+    对 combine reduce 内部的小循环做局部优化，收益不够稳定。
+    继续在旧 packed shape 上做小改动，越来越容易被额外 tensor / memset / 同步成本抵消。
+
+下一步更应该做：
+
+    A. compact recv layout：
+        packed_recv_x 不再按
+            [num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank, hidden]
+        写满潜在大空间，而是只为真实 recv message 建立 compact staging。
+
+    B. 减少 dispatch 两段读写：
+        当前 dispatch 仍是 sender 写本地 IPC staging，receiver count 一遍、fill 再读一遍。
+        后续要么让 sender 同时写更接近最终 compact layout 的 peer buffer，
+        要么把 count/fill 的元数据路径合并，减少 peer staging 重读。
+
+    C. combine reduce 重构：
+        float atomicAdd correctness 稳，但不是最终 high-throughput 方案。
+        后续应按 token 或 expert bucket 做更结构化 reduce，尽量减少跨 message 原子冲突。
+
+短期建议：
+
+    不继续保留 topk_pos 方案。
+    下一阶段优先设计 compact layout 的最小可行版本，先保持 correctness，再比较 4096 / 8192 / 16384 tokens 的显存占用和吞吐。
+
+
+七、2026-06-21 Phase4 初始实验：bucketed dispatch
+
+背景：
+
+    机器重启后重新检查环境，GPU 无残留计算进程。
+    Python import 正常：
+
+        import mooncake.pg
+        import mooncake.ep
+        from mooncake.mooncake_ep_buffer import Buffer
+
+    build_ep_abi0 已能加载当前 mooncake_ep fast path。
+
+本次低风险实验：
+
+    新增环境变量：
+
+        MC_EP_BUCKETED_DISPATCH=1
+
+    默认不设置该变量时，仍走原稳定 NVLink-only dispatch。
+
+设计动机：
+
+    当前默认 dispatch 的 receiver count/fill 会读 sender staging message header，
+    并通过 atomicAdd 建立每个 local_expert/src_rank 的接收位置。
+
+    bucketed dispatch 尝试在 sender 侧先按
+
+        dst_rank, local_expert
+
+    统计并建立 send_layout。receiver 侧直接读取 peer send_layout，
+    理论上可以减少 receiver count 阶段对 message header 的扫描，
+    fill 阶段也可以避免 write_offsets_matrix atomicAdd。
+
+实现边界：
+
+    只新增 nvlink kernel 内部分支。
+    不改变 Python Buffer 接口。
+    不改变 dispatch/combine 外部返回结构。
+    默认路径不启用该实验分支。
+
+默认路径回归：
+
+    2 卡 128 tokens + check + check_dispatch：
+
+        correctness 通过。
+        rank 0: 55.97 GB/s, avg_t = 524.54 us
+        rank 1: 56.71 GB/s, avg_t = 517.73 us
+
+    8 卡 512 tokens + check：
+
+        correctness 通过。
+        dispatch + combine 大约 49.87 - 52.57 GB/s
+        rank 0: 49.87 GB/s, avg_t = 2355.02 us
+
+    说明新增 gated 代码没有破坏默认稳定路径。
+
+bucketed dispatch 结果：
+
+    2 卡 128 tokens + check + check_dispatch：
+
+        correctness 通过。
+        rank 0: 31.70 GB/s, avg_t = 926.30 us
+        rank 1: 32.03 GB/s, avg_t = 916.61 us
+
+    8 卡 512 tokens + check：
+
+        correctness 通过。
+        dispatch + combine 大约 16.43 - 16.46 GB/s
+        rank 0: 16.45 GB/s, avg_t = 7139.52 us
+
+phase timing 对比，8 卡 512 tokens：
+
+    默认路径：
+
+        total 大约 2.25 - 2.37 ms
+        总吞吐约 49.58 - 52.14 GB/s
+        dispatch 多数 rank 约 0.86 - 1.33 ms
+        combine 多数 rank 约 0.92 - 1.63 ms
+
+    MC_EP_BUCKETED_DISPATCH=1：
+
+        total 大约 7.24 ms
+        总吞吐约 16.21 - 16.23 GB/s
+        dispatch 多数 rank 约 4.16 - 5.22 ms，rank 7 本次约 6.36 ms
+        combine 多数 rank 约 2.0 - 3.1 ms，rank 7 本次 combine 较短但 total 仍受整体等待影响
+
+结论：
+
+    bucketed dispatch correctness 是通的，但性能明显退化。
+
+    主要原因不是功能错误，而是这版分桶实现引入了额外 sender count、
+    send_layout 构建、bucketed fill grid 和更多跨 rank 等待点。
+    在当前 packed shape 和 8 卡同步模型下，这些额外 kernel/sync 成本远高于
+    减少 receiver header scan / write offset atomic 的收益。
+
+处理：
+
+    保留为显式实验开关，默认不启用。
+    不把 bucketed dispatch 作为下一阶段主线。
+
+下一步判断：
+
+    继续沿旧 packed shape 做局部元数据微优化，收益风险比已经偏低。
+    更值得做的是：
+
+        1. combine 路径减少 float accumulation / cast 的额外流量；
+        2. compact recv / combine layout，减少实际读写面；
+        3. 重新设计 sender-to-peer final layout，而不是在当前 staging 上继续叠加分桶。
+
+
+八、2026-06-21 Phase4 后续实验：combine pack split 与 header weight
+
+1. combine pack split
+
+新增环境变量：
+
+    MC_EP_COMBINE_PACK_SPLIT=1
+
+动机：
+
+    默认 pack_combine_messages_kernel 的 grid 是：
+
+        blockIdx.x = local_expert * num_ranks + src_rank
+
+    也就是每个 expert/src_rank bucket 只有一个 block。
+    在 high-batch 下，如果某个 bucket 的 count 较大，
+    单个 block 内 8 个 warp 需要串行 grid-stride 处理该 bucket，
+    理论上可能形成 combine pack 长尾。
+
+实验方案：
+
+    新增 pack_combine_messages_split_kernel。
+    grid 改成二维：
+
+        blockIdx.y = bucket
+        blockIdx.x = bucket 内 offset 分片
+
+    多个 block 分摊同一个 bucket 的 offset。
+    默认不启用，只有 MC_EP_COMBINE_PACK_SPLIT=1 时使用。
+
+正确性：
+
+    2 卡 128 tokens + check + check_dispatch 通过。
+    8 卡 512 tokens + check 通过。
+    8 卡 4096 tokens + check 通过。
+
+性能：
+
+    2 卡 128 tokens：
+
+        默认路径本次约 58 - 59 GB/s。
+        split-pack 约 54 GB/s。
+        小 batch 略慢，符合额外 grid/atomic 开销预期。
+
+    8 卡 512 tokens：
+
+        split-pack 总体约 50 - 53 GB/s。
+        与默认路径同档，没有稳定提升。
+
+    8 卡 4096 tokens：
+
+        split-pack 主 benchmark 约 51 - 53 GB/s。
+        默认路径同轮约 48 - 52 GB/s，存在运行波动。
+        phase timing 下两者 total 都约 29 - 32 GB/s，不足以证明 split-pack 有收益。
+
+结论：
+
+    combine pack split correctness 成立，但没有稳定性能收益。
+    这说明当前 combine 的主要瓶颈并不只是 pack 阶段的单 bucket block 长尾，
+    或者新增 block 并发带来的 atomicAdd(send_counts) 竞争和调度开销抵消了收益。
+
+处理：
+
+    保留为显式实验开关：
+
+        MC_EP_COMBINE_PACK_SPLIT=1
+
+    默认不启用。
+
+
+2. header weight 实验
+
+尝试过一个更激进但低代码量的想法：
+
+    在 combine pack 阶段，把 combine weight 写入 message header[2]。
+    reduce 阶段直接读取 header weight，避免每条 combine message 再扫描：
+
+        topk_idx[token, 0..num_topk)
+        topk_weights[token, 0..num_topk)
+
+实验结果：
+
+    编译通过。
+    2 卡 128 tokens 的 dispatch correctness 通过。
+    但 combine correctness 失败：
+
+        rank 1 diff = 0.2226826492103997
+
+原因：
+
+    这个想法在语义上不成立。
+
+    combine pack 运行在 expert 所在 rank。
+    但 combine weight 属于原始 source rank 的 token/topk 选择。
+    expert rank 在 pack combine message 时看到的 token_idx 是 source rank token id，
+    不能用自己本 rank 的 topk_idx/topk_weights 来计算该 source token 的 weight。
+
+    reduce 阶段运行在 source rank，那里才有与 token_idx 对应的正确 topk_weights。
+
+处理：
+
+    已撤回 header weight 实验代码。
+    不保留 MC_EP_COMBINE_HEADER_WEIGHT 开关。
+    回退后重新编译通过。
+
+回退后验证：
+
+    2 卡 128 tokens + check + check_dispatch 通过。
+    rank 0: 57.71 GB/s, avg_t = 508.77 us
+    rank 1: 57.40 GB/s, avg_t = 511.52 us
+
+
+九、当前结论
+
+截至 2026-06-21：
+
+    默认 NVLink-only high-batch path 仍正确、稳定，8 卡 512/4096 大致维持 50GB/s 档位。
+
+    三个 Phase4 局部优化实验的结论是：
+
+        bucketed dispatch：
+            correctness 通过，但 8 卡 512 退化到约 16GB/s，不作为主线。
+
+        combine pack split：
+            correctness 通过，但没有稳定收益，默认不启用。
+
+        header weight：
+            combine 语义不成立，已撤回。
+
+下一步建议：
+
+    不继续在当前 packed shape 上叠加小开关。
+    这些实验说明局部元数据和单 kernel 形态调整已经很难带来接近 DeepEP 的跃迁。
+
+    后续应该回到更大的结构改动：
+
+        1. compact recv layout；
+        2. source-rank 可用的 combine 权重/位置元数据传递设计；
+        3. 减少 sender staging -> receiver packed -> combine staging 的两段搬运；
+        4. 如果继续保留旧外部 shape，则只把它作为兼容输出，而不是内部主数据路径。
+
+九、2026-06-22 Phase5 direct dispatch 正向修正：跳过无效 recv_x 全量清零
+
+1. 背景
+
+Phase5 初版 MC_EP_DIRECT_DISPATCH=1 的目标是把 dispatch 从：
+
+    sender local staging -> receiver scan/count/fill
+
+推进到：
+
+    sender 直接写 receiver IPC-visible 的兼容 packed_recv_x/src_info/layout_range 区域
+
+这一步保持 MooncakeEP 对外接口和 packed layout 不变，但第一版协议较保守：
+
+    init -> remote count -> mark/wait count done -> build layout -> remote fill -> mark/wait fill done
+
+初测 2 卡 128 tokens 正确性通过，但吞吐只有约 35 GB/s，低于 Phase3 默认路径。
+
+2. 本次修改
+
+发现 direct_init_slot_kernel 每次都会清零整个 direct recv_x 区域：
+
+    [num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank, hidden]
+
+在 high-batch / 8 卡下，这个区域很大，而且有效 token 区域会被后续 direct_fill_to_peer_kernel 覆盖；combine 和 dispatch correctness 依赖的是 src_info/layout_range/recv_count 的有效区域，不需要无效 recv_x slot 为 0。
+
+因此修改为：
+
+    默认只清 direct metadata 和 src_info=-1
+    不再清零整个 recv_x 大矩阵
+
+新增回退开关：
+
+    MC_EP_DIRECT_ZERO_X=1
+
+设置该变量时恢复旧行为，继续清零 direct recv_x。
+
+3. 代码位置
+
+    /output/Mooncake/mooncake-ep/src/mooncake_ep_nvlink_kernel.cu
+
+主要变化：
+
+    use_direct_zero_x()
+    direct_init_slot_kernel(..., bool zero_x)
+
+4. 构建验证
+
+构建命令：
+
+    cmake --build /output/Mooncake/build_ep_abi0 -j4
+
+结果：通过。
+
+5. 默认路径回归
+
+环境：
+
+    MC_EP_TRANSPORT=nvlink_only
+    不设置 MC_EP_DIRECT_DISPATCH
+
+2 卡 128 tokens，hidden=7168，topk=8，experts=256：
+
+    dispatch correctness ok
+    dispatch + combine bandwidth:
+        rank0 约 55.94 GB/s
+        rank1 约 56.97 GB/s
+
+说明 direct-only 修改没有影响默认 Phase3 稳定路径。
+
+6. Direct path 2 卡结果
+
+环境：
+
+    MC_EP_TRANSPORT=nvlink_only
+    MC_EP_DIRECT_DISPATCH=1
+
+2 卡 128 tokens，hidden=7168，topk=8，experts=256：
+
+    dispatch correctness ok
+    dispatch + combine bandwidth:
+        rank0 约 59.18 GB/s
+        rank1 约 59.08 GB/s
+
+对比 Phase5 初版约 35 GB/s，本次跳过 recv_x 全量清零后，2 卡小规模 direct path 已恢复到接近/略高于默认路径。
+
+7. Direct path 8 卡结果
+
+环境：
+
+    MC_EP_TRANSPORT=nvlink_only
+    MC_EP_DIRECT_DISPATCH=1
+
+8 卡 512 tokens，hidden=7168，topk=8，experts=256，--check：
+
+    dispatch + combine bandwidth 约 68.55 - 72.73 GB/s
+    phase timing rank0:
+        dispatch = 738.70 us, 79.49 GB/s
+        combine  = 907.63 us, 64.70 GB/s
+        total    = 1655.71 us, 70.93 GB/s
+
+8 卡 512 tokens，--check --check-dispatch：
+
+    所有 rank dispatch correctness ok
+    dispatch + combine bandwidth 约 69.07 - 73.40 GB/s
+
+8. 判断
+
+这是 Phase5 direct dispatch 的第一个明确正向结果。
+
+相对 Phase3 默认路径 8 卡 512 tokens 约 50 - 53 GB/s，本次 direct path 达到约 69 - 73 GB/s，说明：
+
+    1. 直接写 receiver IPC-visible output 区域的方向是有价值的；
+    2. Phase5 初版慢的主要原因之一是额外清零大矩阵，而不只是 direct peer-write 本身；
+    3. 当前瓶颈已经转向 direct 协议里的多阶段同步和 combine reduce。
+
+9. 当前状态
+
+默认路径仍保持 Phase3 稳定实现。
+
+Direct path 仍需显式开启：
+
+    MC_EP_DIRECT_DISPATCH=1
+
+本次修改后，direct path 在 8 卡 512 tokens 下已经超过默认路径，但还没有设为默认。后续需要继续验证：
+
+    1. 8 卡 4096 / 8192 / 16384 tokens；
+    2. direct path 的显存压力，当前 8 卡 512 buffer/rank 约 4776 MB；
+    3. 是否减少 count_done/layout_ready/fill_done 的同步阶段；
+    4. combine reduce 是否仍是主要瓶颈。
+
+十、2026-06-22 Phase5 direct dispatch 高 batch 验证：4096 / 8192 tokens
+
+1. 显存估算
+
+当前 direct path 为了保持 MooncakeEP packed layout 兼容，会在 gdr_buffer 中额外放置 direct output slot：
+
+    [num_local_experts, num_ranks * num_max_dispatch_tokens_per_rank, hidden]
+
+因此 buffer 随 num_max_dispatch_tokens_per_rank 线性增长。
+
+本次估算：
+
+    4096 tokens: 约 35.13 GiB / rank
+    8192 tokens: 约 70.21 GiB / rank
+    16384 tokens: 约 140.35 GiB / rank
+
+机器为 A800 80GB，因此：
+
+    4096 可以安全跑；
+    8192 接近上限但可尝试；
+    16384 当前 direct packed layout 下无法跑，除非后续做 compact direct output 或减少双 slot/legacy staging 占用。
+
+2. 8 卡 4096 tokens
+
+环境：
+
+    MC_EP_TRANSPORT=nvlink_only
+    MC_EP_DIRECT_DISPATCH=1
+
+参数：
+
+    ranks=8
+    tokens=4096
+    hidden=7168
+    topk=8
+    experts=256
+    --check --phase-timing
+
+结果：
+
+    buffer/rank: 37725.68 MB
+    correctness: --check 通过
+    dispatch + combine bandwidth: 约 58.35 - 61.41 GB/s
+
+rank0 phase timing：
+
+    dispatch = 10952.24 us, 42.89 GB/s
+    combine  = 5002.86 us, 93.90 GB/s
+    total    = 15964.66 us, 58.85 GB/s
+
+其他 rank phase timing 存在明显分布差异：
+
+    dispatch 约 2976 - 10952 us
+    combine  约 5002 - 12103 us
+    total    约 15068 - 15964 us
+
+判断：
+
+    4096 下 direct path 仍高于 Phase3 默认 50GB/s 档位，但增益小于 512 tokens。
+    rank 间 phase timing 差异说明当前 direct 协议仍有同步/负载不均衡问题。
+
+3. 8 卡 8192 tokens
+
+环境：
+
+    MC_EP_TRANSPORT=nvlink_only
+    MC_EP_DIRECT_DISPATCH=1
+
+参数：
+
+    ranks=8
+    tokens=8192
+    hidden=7168
+    topk=8
+    experts=256
+    --check --phase-timing
+
+结果：
+
+    buffer/rank: 75382.14 MB
+    correctness: --check 通过
+    dispatch + combine bandwidth: 约 53.80 - 54.96 GB/s
+
+rank0 phase timing：
+
+    dispatch = 23937.25 us, 39.25 GB/s
+    combine  = 9456.86 us, 99.35 GB/s
+    total    = 33402.91 us, 56.25 GB/s
+
+其他 rank phase timing：
+
+    dispatch 约 5845 - 23937 us
+    combine  约 9456 - 21975 us
+    total    约 27830 - 33402 us
+
+判断：
+
+    8192 能跑通，但显存已经非常紧张。
+    总吞吐约 54 - 55 GB/s，仍略高于 Phase3 默认 4096 档位，但高 batch 扩展性不理想。
+    direct path 当前瓶颈主要不是物理 NVLink copy，而是 packed layout 显存占用、多阶段同步、以及 rank 间负载/等待不均衡。
+
+4. 16384 tokens
+
+未运行。
+
+原因：
+
+    当前 direct packed layout 估算 buffer/rank 约 140 GiB，超过 A800 80GB。
+
+这说明如果比赛目标包含 16384 tokens，后续必须做 compact direct output 或者移除 direct path 中 legacy staging + direct output 双重占用，否则无法覆盖该 batch size。
+
+5. 阶段结论
+
+Phase5 direct path 已经从负面实验变成正向实验：
+
+    512 tokens: 约 69 - 73 GB/s
+    4096 tokens: 约 58 - 61 GB/s
+    8192 tokens: 约 54 - 55 GB/s
+
+但它目前还不是最终形态：
+
+    1. 显存占用过大；
+    2. 16384 tokens 无法运行；
+    3. phase timing 显示 rank 间 dispatch/combine 互相等待明显；
+    4. 还没有真正做到 DeepEP normal intranode 的 compact recv_x + channelized pipeline。
+
+下一阶段更应该处理 compact layout / channelized protocol，而不是继续在固定 packed 大矩阵上小修小补。
+
+
+Phase6：compact dispatch-only 原型与显存占用优化
+================================================
+
+时间：2026-06-22
+
+目标：
+
+    在不改 MooncakeEP 原有 dispatch/combine 对外接口、不影响默认 RDMA/low-latency path 的前提下，
+    新增一个实验性的 compact dispatch-only 路径，用来验证 DeepEP normal intranode 中最关键的
+    compact recv_x 思路是否适合迁移到 MooncakeEP。
+
+环境变量：
+
+    MC_EP_TRANSPORT=nvlink_only
+    MC_EP_COMPACT_DISPATCH=1
+
+测试入口：
+
+    bench_mooncake_ep_high_batch.py --compact-dispatch-only
+
+新增接口：
+
+    Python:
+        Buffer.compact_dispatch(...)
+
+    C++/pybind:
+        MooncakeEpBuffer::compact_dispatch(...)
+
+    CUDA:
+        nvlink_only_compact_dispatch_bf16(...)
+
+返回数据：
+
+    compact_recv_x:      [max_recv_selections, hidden], bf16
+    compact_src_rank:    [max_recv_selections], int32
+    compact_src_token:   [max_recv_selections], int32
+    compact_expert:      [max_recv_selections], int32
+    compact_recv_count:  [1], int32
+
+语义：
+
+    每个有效 topk selection 只写一条 compact row。
+    接收端不再生成：
+
+        [num_local_experts, num_ranks * max_tokens, hidden]
+
+    这种 packed 大矩阵，而是生成按实际接收 selection 数量排列的 compact buffer。
+
+注意：
+
+    这还是 dispatch-only 原型。
+    它还没有接入原有 combine，也还没有实现 DeepEP 那种完整 layout-first + channel pipeline。
+    现阶段的作用是先解决 packed layout 显存太大、高 batch 无法测试的问题。
+
+
+1. 修复过的问题
+---------------
+
+第一次 2 卡运行时出现 CUDA misaligned address。
+
+原因：
+
+    compact 元数据区用 int 数组连续排列，compact_recv_x 紧跟在 expert[] 后面。
+    这个位置不保证 16B 对齐，但 kernel 用 int4 向量化读写 bf16 row。
+
+修复：
+
+    compact_recv_x 改为从 compact_meta_bytes_for_ranks(...) 之后开始。
+    compact_meta_bytes_for_ranks 本身按 128B 对齐。
+    C++ wrapper 和 CUDA kernel 两边保持同一套 layout。
+
+另外，Python oracle 里显式把 expected_meta_tensor 放到 CPU，避免默认 device 导致 CPU/CUDA 混用。
+
+
+2. 第一版 compact 结果
+----------------------
+
+第一版 compact slot 仍放在 legacy dispatch staging 之后。
+这已经能让 16384 tokens 跑起来，但仍白白保留了一份旧 staging 区。
+
+结果：
+
+    2 卡 128 tokens:
+        correctness: 通过
+        buffer/rank: 187.22 MB
+        compact dispatch-only: 约 126 GB/s
+
+    8 卡 512 tokens:
+        correctness: 通过
+        buffer/rank: 1957.43 MB
+        compact dispatch-only: 约 125 - 126 GB/s
+
+    8 卡 4096 tokens:
+        correctness: 通过
+        buffer/rank: 15174.99 MB
+        compact dispatch-only: 约 156.3 - 156.5 GB/s
+
+    8 卡 8192 tokens:
+        correctness: 通过
+        buffer/rank: 30280.78 MB
+        compact dispatch-only: 约 156.9 - 157.0 GB/s
+
+    8 卡 16384 tokens:
+        correctness: 通过
+        buffer/rank: 60492.35 MB
+        compact dispatch-only: 约 159.0 GB/s
+
+关键意义：
+
+    Phase5 direct packed path 下 16384 tokens 估算约 140GiB/rank，无法运行。
+    compact dispatch 第一版已经把 16384 tokens 变成可运行。
+
+
+3. 去掉 legacy staging 后的 compact-only 结果
+---------------------------------------------
+
+随后进一步修改：
+
+    compact_slot_base 不再放在 legacy_dispatch_total_bytes(...) 之后，
+    而是直接从 gdr_buffer 起点开始放两个 compact slot。
+
+同时修改：
+
+    get_ep_buffer_size_hint(...)
+
+在 MC_EP_COMPACT_DISPATCH=1 时直接返回 compact-only 需要的容量，不再加旧 staging 区。
+
+结果：
+
+    2 卡 128 tokens:
+        correctness: 通过
+        buffer/rank: 58.77 MB
+        compact dispatch-only: 约 123 - 125 GB/s
+
+    8 卡 512 tokens:
+        correctness: 通过
+        buffer/rank: 940.31 MB
+        compact dispatch-only: 约 127.4 - 127.9 GB/s
+
+    8 卡 16384 tokens:
+        correctness: 通过
+        buffer/rank: 30089.94 MB
+        compact dispatch-only: 约 159.2 GB/s
+
+显存变化：
+
+    8 卡 512:
+        1957.43 MB -> 940.31 MB
+
+    8 卡 16384:
+        60492.35 MB -> 30089.94 MB
+
+    对比 Phase5 direct packed:
+        8192 tokens 约 75382.14 MB/rank
+        16384 tokens 约 140 GiB/rank，无法运行
+
+结论：
+
+    compact-only dispatch 证明了显存主要矛盾确实来自 packed layout。
+    在只保留实际 selection row 的情况下，8 卡 16384 tokens 已经可以稳定跑 correctness。
+    dispatch-only 带宽在高 batch 下约 159 GB/s，已经接近 DeepEP 单机 high-batch 方向的目标量级，
+    但这还不是完整 EP 性能，因为 combine 尚未接入 compact handle。
+
+
+4. 当前限制
+-----------
+
+    1. compact_dispatch 是新增实验接口，不替代原有 dispatch/combine。
+
+    2. 目前只验证 dispatch-only，不包含 expert 计算后的 combine/reduce。
+
+    3. 当前 compact row 顺序由 remote atomicAdd 决定，只保证通过 metadata 还原语义，
+       不保证 deterministic physical order。
+
+    4. 当前还是每个 topk selection 一条 row。
+       后续如果要更接近 DeepEP normal path，需要继续做 layout-first，减少 atomic 写入和等待。
+
+    5. 当前同步仍然是所有 sender 写完后 mark done，尚未实现 channelized pipeline。
+
+
+5. 下一步建议
+-------------
+
+下一阶段应该优先做 compact combine：
+
+    输入：
+        compact_recv_x
+        compact_src_rank
+        compact_src_token
+        compact_expert
+        compact_recv_count
+
+    目标：
+        expert rank 处理 compact rows 后，把结果按 src_rank/src_token 发回原 rank；
+        source rank 按 topk_idx/topk_weights 做 weighted reduce，生成 combined_x。
+
+第一版可以保守：
+
+    1. 先做 correctness；
+    2. 使用清晰 metadata；
+    3. 允许多几个 kernel launch；
+    4. 不急于 channel pipeline。
+
+等 compact dispatch + compact combine 都正确后，再继续优化：
+
+    1. layout-first prefix-sum，替代 remote atomicAdd；
+    2. 按 rank/channel 分段；
+    3. cached handle；
+    4. dispatch/combine pipeline 化；
+    5. 最后再考虑把 compact path 接回原有 dispatch/combine 对外语义。
+
+
+2026-06-22 追加：Phase6/Phase7 compact dispatch + compact combine
+===============================================================
+
+1. 本轮目标
+-----------
+
+前一阶段 compact dispatch-only 已经证明两个判断：
+
+    1. packed layout 是高 batch 显存爆炸的主要原因；
+    2. compact dispatch 在 8 卡 16384 tokens 下可以达到约 159 GB/s。
+
+但完整 EP 还必须包含 combine。上一版 compact combine 的做法是：
+
+    每条 compact row 一个 warp；
+    根据 src_token/expert 找权重；
+    用 float accumulator + atomicAdd 写回 combined_x；
+    最后再 cast 到 BF16。
+
+这个版本正确，但 8 卡 512 tokens full dispatch+combine 只有约 72 - 82 GB/s。
+主要瓶颈不是 dispatch，而是 combine 的 atomic reduce 和消息行扫描。
+
+
+2. 新增 route table
+-------------------
+
+本轮在 compact slot 的 metadata 里增加 source-rank 本地 route table：
+
+    route_rank[token * topk + k] = dst_rank
+    route_row[token * topk + k]  = dst rank compact buffer 里的 row index
+
+dispatch 仍然把 payload 写到目标 expert rank 的 compact_recv_x：
+
+    compact_recv_x[row, hidden]
+    compact_src_rank[row]
+    compact_src_token[row]
+    compact_expert[row]
+    compact_src_count[src_rank]
+
+同时，sender 在自己的 local compact slot 记录每个 selection 对应的 remote row。
+这样 combine 不需要扫描所有 compact rows，也不需要通过 src_token/expert 反查。
+
+当前 compact metadata layout：
+
+    recv_count:      int[1]
+    done:            int[num_ranks]
+    src_count:       int[num_ranks]
+    route_rank:      int[num_max_tokens * max_topk]
+    route_row:       int[num_max_tokens * max_topk]
+    src_rank:        int[num_ranks * num_max_tokens * max_topk]
+    src_token:       int[num_ranks * num_max_tokens * max_topk]
+    expert:          int[num_ranks * num_max_tokens * max_topk]
+    compact_recv_x:  aligned BF16 payload area
+
+注意：
+
+    compact_recv_x 仍然保持 128B/NUM_BUFFER_ALIGNMENT_BYTES 对齐，
+    因为 dispatch copy kernel 使用 int4 vectorized copy。
+
+
+3. token-owned combine
+----------------------
+
+新 combine 默认走 token-owned kernel：
+
+    1. source rank 等待所有可能的 peer rank 对自己的 dispatch done；
+    2. 每个输出元素 combined_x[token, hidden_idx] 由一个 CUDA thread 负责；
+    3. 该 thread 循环 topk：
+        - 从 route_rank/route_row 找到 remote compact row；
+        - 读取 peer compact_recv_x[row, hidden_idx]；
+        - 乘 topk_weights[token, k]；
+        - 在寄存器中累加；
+    4. 直接写 BF16 combined_x。
+
+这和上一版相比有三个重要变化：
+
+    1. 不再对 combined_accum 做 atomicAdd；
+    2. 不再分配 float32 combined_accum；
+    3. combine 读取路径从 row-owned 变成 token-owned。
+
+保留旧 row-owned atomic reduce 作为回退：
+
+    MC_EP_COMPACT_COMBINE_TOKEN=0
+
+默认：
+
+    MC_EP_COMPACT_COMBINE_TOKEN unset 或非 0，走 token-owned combine。
+
+
+4. 对外接口
+-----------
+
+默认 MooncakeEP 接口仍未改变：
+
+    Buffer.dispatch(...)
+    Buffer.combine(...)
+    Buffer.get_ep_buffer_size_hint(...)
+
+实验路径仍然是 opt-in：
+
+    MC_EP_TRANSPORT=nvlink_only
+    MC_EP_COMPACT_DISPATCH=1
+
+新增实验接口仍然是：
+
+    Buffer.compact_dispatch(...)
+    Buffer.compact_combine(...)
+
+也就是说，本轮没有把原有 RDMA/low-latency path 改坏，也没有改变默认 API 形状。
+
+
+5. 正确性结果
+-------------
+
+测试语义：
+
+    benchmark 中暂时没有真实 expert compute，
+    expert output 等于 dispatch 输入 x，
+    因此 combine expected 为：
+
+        expected = x * topk_weights.sum(dim=1).view(-1, 1)
+
+已验证：
+
+    2 卡 128 tokens:
+        compact dispatch correctness: 通过
+        compact combine correctness: 通过
+        diff 约 1.35e-6
+
+    8 卡 512 tokens:
+        compact combine correctness: 通过
+        diff 约 1.34e-6 到 1.37e-6
+
+    8 卡 4096 tokens:
+        compact combine correctness: 通过
+        diff 约 1.34e-6 到 1.35e-6
+
+    8 卡 16384 tokens:
+        compact combine correctness: 通过
+        diff 约 1.34e-6 到 1.35e-6
+
+旧 atomic 回退模式也做了 2 卡 128 tokens correctness 回归：
+
+    MC_EP_COMPACT_COMBINE_TOKEN=0
+    correctness: 通过
+    性能仍约 75 GB/s
+
+
+6. 性能结果
+-----------
+
+环境：
+
+    MC_FORCE_TCP=1
+    MC_EP_TRANSPORT=nvlink_only
+    MC_EP_COMPACT_DISPATCH=1
+    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+    hidden=7168
+    topk=8
+    experts=256
+
+8 卡 512 tokens：
+
+    buffer/rank: 940.38 MB
+    compact dispatch + combine: 约 123 - 126 GB/s
+    phase timing:
+        dispatch: 约 471 - 489 us，约 120 - 125 GB/s
+        combine:  约 464 - 488 us，约 120 - 126 GB/s
+        total:    约 953 - 971 us，约 121 - 123 GB/s
+
+8 卡 4096 tokens：
+
+    buffer/rank: 7523.01 MB
+    compact dispatch + combine: 约 143.5 GB/s
+    phase timing:
+        dispatch: 约 3124 - 3136 us，约 150 GB/s
+        combine:  约 3409 - 3423 us，约 137 GB/s
+        total:    约 6550 us，约 143 GB/s
+
+8 卡 16384 tokens：
+
+    buffer/rank: 30092.03 MB
+    compact dispatch + combine: 约 146 GB/s
+    phase timing:
+        dispatch: 约 11750 - 11940 us，约 157 - 160 GB/s
+        combine:  约 13311 - 13364 us，约 140 - 141 GB/s
+        total:    约 25070 - 25268 us，约 148 - 150 GB/s
+
+对比上一版 compact combine：
+
+    8 卡 512 tokens:
+        row-owned atomic combine: 约 72 - 82 GB/s
+        token-owned route combine: 约 123 - 126 GB/s
+
+对比原始 MooncakeEP NVLink IPC 约 60 - 80 GB/s：
+
+    现在 compact full path 已经在 512 / 4096 / 16384 tokens 下超过原始路径。
+
+
+7. 当前瓶颈
+-----------
+
+这轮已经解决了最明显的 combine atomic 瓶颈，但还不是 DeepEP 的最终形态。
+
+剩余问题：
+
+    1. dispatch 仍然用 remote atomicAdd 分配 compact row；
+    2. dispatch/combine 仍然是 coarse synchronization，不是 channelized pipeline；
+    3. combine 现在每个 output element 循环 topk，读 remote peer BF16 payload，
+       高 batch 下 combine 约 140 GB/s，低于 dispatch 的约 158 - 160 GB/s；
+    4. compact buffer 仍按 worst-case num_ranks * num_tokens * topk 预留，
+       比旧 packed layout 小很多，但还不是按实际负载动态压缩；
+    5. 当前 benchmark 的 expert compute 是 identity，还没有接真实 expert output 写回路径。
+
+
+8. 下一步建议
+-------------
+
+下一阶段建议继续围绕 layout-first 和 pipeline 做：
+
+    1. dispatch 先做 per-dst/per-src count + prefix sum，减少 remote atomicAdd；
+    2. route table 可以继续保留，因为它对 token-owned combine 很有价值；
+    3. 尝试把 dispatch/combine 的 done 同步拆成 rank/channel 粒度；
+    4. benchmark 增加更接近真实 expert output 的 combine 输入，而不是直接用 dispatch x；
+    5. 如果要进一步接近 DeepEP，应该把“按 token/topk 可直接定位 row”作为核心 handle，
+       而不是回到按 row 扫描和 atomic reduce。

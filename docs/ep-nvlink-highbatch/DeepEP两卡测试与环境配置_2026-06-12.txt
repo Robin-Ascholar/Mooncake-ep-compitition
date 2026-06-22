@@ -1,0 +1,225 @@
+DeepEP 两卡高 Batch Baseline 测试记录与解释性分析
+日期: 2026-06-12
+记录时间: 2026-06-12 03:01:08 UTC
+
+一、测试目标
+
+本次测试目标是先在当前两卡环境下验证 DeepEP intranode high-throughput 路径能否跑通，并观察高 batch 下的性能趋势。
+
+这次不测试:
+- internode high-throughput 路径
+- low-latency 路径
+- 8 卡/NVSwitch 场景
+- Mooncake EP 实现
+
+二、依赖隔离原则
+
+这次测试特别注意了 DeepEP 与 Mooncake 的依赖隔离。
+
+隔离方式:
+- 为 DeepEP 单独创建 venv: /output/DeepEP/.venv-deepep
+- DeepEP wheel 安装在该 venv 内
+- 新增构建依赖 ninja 只安装在该 venv 内
+- 没有使用 /output/local 作为 LD_LIBRARY_PATH
+- 没有修改 Mooncake 目录
+- 没有把 DeepEP 安装进系统 Python
+
+运行时使用的关键环境变量:
+
+PYTHONNOUSERSITE=1
+CUDA_VISIBLE_DEVICES=0,1
+MASTER_ADDR=127.0.0.1
+WORLD_SIZE=1
+RANK=0
+LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64
+
+说明:
+- venv 使用 --system-site-packages 复用系统 PyTorch/CUDA 包。
+- 这会复用 /usr/local/lib/python3.10/site-packages 中已有 torch，但 DeepEP 自身安装在 /output/DeepEP/.venv-deepep。
+- 当前没有把 Mooncake 的 Python package、build 产物或 /output/local 动态库路径放入 DeepEP 测试环境。
+
+三、环境信息
+
+GPU:
+- 2 x NVIDIA A800-SXM4-80GB
+- CUDA capability: (8, 0)
+- P2P 检查: GPU0 <-> GPU1 均可访问
+
+软件:
+- Python: 3.10.16
+- PyTorch: 2.4.0+cu121
+- PyTorch CUDA: 12.1
+- nvcc: CUDA 12.1, V12.1.105
+- NVIDIA Driver: 580.95.05
+- nvidia.nvshmem: 未安装
+
+NVLink 状态:
+
+GPU0:
+- Link 0-7: 每条 25 GB/s
+
+GPU1:
+- Link 0-7: 每条 25 GB/s
+
+因此，每张 A800-SXM4 的 NVLink 单向聚合标称带宽约为:
+
+8 * 25 GB/s = 200 GB/s
+
+四、DeepEP 构建口径
+
+当前机器是 A800/SM80，因此构建时禁用 SM90 特性:
+
+DISABLE_SM90_FEATURES=1
+TORCH_CUDA_ARCH_LIST=8.0
+DISABLE_AGGRESSIVE_PTX_INSTRS=1
+
+因为没有安装 NVSHMEM，构建时没有设置 NVSHMEM_DIR。
+
+DeepEP setup.py 给出的构建摘要显示:
+- NVSHMEM 未启用
+- internode 和 low-latency features disabled
+- 编译源文件只包含:
+  - csrc/deep_ep.cpp
+  - csrc/kernels/runtime.cu
+  - csrc/kernels/layout.cu
+  - csrc/kernels/intranode.cu
+
+这意味着本次测试只覆盖 DeepEP intranode high-throughput normal kernels。
+
+五、测试命令
+
+小规模 smoke test:
+
+env PYTHONNOUSERSITE=1 CUDA_VISIBLE_DEVICES=0,1 MASTER_ADDR=127.0.0.1 MASTER_PORT=8361 WORLD_SIZE=1 RANK=0 LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64 \
+  /output/DeepEP/.venv-deepep/bin/python /output/DeepEP/tests/test_intranode.py \
+  --num-processes 2 --num-tokens 512 --hidden 7168 --num-topk 8 --num-experts 256
+
+默认/高 batch 测试:
+
+env PYTHONNOUSERSITE=1 CUDA_VISIBLE_DEVICES=0,1 MASTER_ADDR=127.0.0.1 MASTER_PORT=<port> WORLD_SIZE=1 RANK=0 LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64 \
+  /output/DeepEP/.venv-deepep/bin/python /output/DeepEP/tests/test_intranode.py \
+  --num-processes 2 --num-tokens <tokens> --hidden 7168 --num-topk 8 --num-experts 256
+
+其中 tokens 测试了:
+- 512
+- 4096
+- 8192
+- 16384
+
+六、测试结果
+
+所有测试 correctness 均通过。
+
+结果表:
+
+tokens | layout kernel | best dispatch | dispatch time | best combine | combine time
+512    | 0.028 ms      | 124.03 GB/s   | 118.24 us     | 123.98 GB/s  | 118.29 us
+4096   | 0.049 ms      | 198.98 GB/s   | 588.12 us     | 192.97 GB/s  | 606.45 us
+8192   | 0.089 ms      | 210.47 GB/s   | 1112.36 us    | 200.10 GB/s  | 1170.04 us
+16384  | 0.168 ms      | 215.15 GB/s   | 2175.38 us    | 204.88 GB/s  | 2284.41 us
+
+观察:
+- batch 从 512 增大到 4096 后，逻辑带宽明显上升，说明固定开销被摊薄。
+- 8192 和 16384 继续略有上升，但已经接近平台/实现上限。
+- combine 的趋势与 dispatch 类似，但数值略低。
+
+七、关于 215 GB/s 超过 200 GB/s 的解释
+
+这部分是本次测试最需要谨慎解释的地方。
+
+DeepEP test_intranode.py 中带宽统计口径是:
+
+dispatch_bf16_nvl_recv_bytes = recv_x.numel() * 2
+bandwidth = dispatch_bf16_nvl_recv_bytes / kernel_time
+
+combine 的统计口径类似:
+
+combine_bf16_nvl_send_bytes = dispatch_bf16_nvl_recv_bytes
+
+也就是说，脚本打印的 "GB/s (NVL)" 是:
+
+逻辑 recv/send BF16 字节数 / kernel 时间
+
+它不是:
+
+真实 NVLink 物理链路上的 payload bytes / 时间
+
+在两卡场景下，这个差异会非常明显。
+
+原因如下:
+
+1. A800 单条 NVLink 是 25 GB/s，但一张卡有 8 条，单向聚合标称带宽约 200 GB/s。
+
+2. DeepEP 脚本中的 recv_x 包含当前 rank 收到的全部 token 数据。
+
+3. 在 num_ranks=2、num_topk=8、num_experts=256 的随机 gating 下，每个 token 基本都会同时命中两个 rank。
+
+4. 因此，rank0 的 recv_x 近似包含:
+
+   来自 rank0 本地的 token
+   +
+   来自 rank1 跨卡的 token
+
+   也就是约 2 * num_tokens 的逻辑数据。
+
+5. 但真实走 NVLink 的部分主要是来自另一个 rank 的跨卡数据。当前 rank 本地保留/重排的数据不应按物理 NVLink payload 计入。
+
+6. 因此，脚本报告的 215 GB/s 是逻辑带宽，不能直接与 200 GB/s 的物理 NVLink 聚合上限比较。
+
+一个粗略的两卡物理口径修正是:
+
+逻辑带宽 / 2
+
+例如:
+
+215.15 GB/s / 2 = 107.58 GB/s
+
+这个估算只用于帮助理解数量级，不是精确硬件计数。
+
+结论:
+- DeepEP 输出 215 GB/s 并不表示 NVLink 物理链路超过了 200 GB/s 上限。
+- 它主要反映了 DeepEP 测试脚本的逻辑字节统计口径。
+- 两卡场景下，本地数据会被计入逻辑 recv_x 字节，导致打印值相对物理 NVLink payload 偏高。
+
+八、这组数据适合说明什么
+
+适合说明:
+- DeepEP intranode high-throughput 路径在当前两卡环境可以跑通。
+- A800/SM80 BF16 构建可用。
+- 当前环境下 batch 增大后，DeepEP 的 kernel 固定开销被摊薄。
+- 4096 以上 batch 的逻辑带宽已经接近当前两卡测试口径下的高位区间。
+- DeepEP 专用 venv 隔离方案可用，没有污染 Mooncake 环境。
+
+不适合说明:
+- 真实物理 NVLink payload 带宽就是 215 GB/s。
+- 8 卡/NVSwitch 下也能达到同样趋势。
+- internode/RDMA 路径性能。
+- low-latency 路径性能。
+- FP8 dispatch 性能。
+
+九、后续如果切换到 8 卡建议
+
+切换到 8 卡后建议继续保持隔离:
+
+- 仍使用 DeepEP 独立 venv
+- 不复用 Mooncake 的 /output/local LD_LIBRARY_PATH
+- 如果要启用 internode 或 low-latency，再单独准备 NVSHMEM
+- 先跑 test_intranode.py --num-processes 8
+- 再视需要跑 4096、8192、16384 tokens
+
+8 卡测试更有解释性的点:
+- all-to-all peer 数增加
+- 每个 rank 的本地/远端比例变化
+- NVSwitch 或多 NVLink 路径压力更接近真实 EP
+- DeepEP 默认 8 卡配置更接近 README 中的 normal kernel benchmark 场景
+
+如果需要物理口径，应补充:
+- NVLink counter 前后差值
+- 或独立 P2P memcpy/all-to-all microbenchmark
+- 或用 profiler/Nsight 观察实际 NVLink traffic
+
+十、当前结论
+
+两卡 DeepEP intranode high-batch baseline 已经跑通。
+
+本次结果可以作为功能验证和趋势 baseline 使用，但不能直接作为物理 NVLink 线速结论。尤其是 215 GB/s 超过 200 GB/s 的现象，应解释为 DeepEP 测试脚本逻辑带宽口径导致的表观值，而不是硬件物理带宽超过上限。

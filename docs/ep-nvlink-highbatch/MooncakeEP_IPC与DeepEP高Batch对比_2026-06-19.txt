@@ -1,0 +1,195 @@
+Mooncake EP IPC 与 DeepEP 八卡高 Batch 对比记录
+日期: 2026-06-19
+记录时间: 2026-06-19 11:19:25 UTC
+
+一、结论摘要
+
+本次拿到的是 Mooncake EP IPC data-path baseline，不是原始 test_mooncake_ep.py 完整 baseline。
+
+原因:
+- 当前容器内没有 nvidia_peermem / nv_peer_mem。
+- CUDA DMA-BUF GPUDirect RDMA 能力也未暴露给 Mooncake。
+- 原始 Mooncake EP test 依赖 Mooncake PG 初始化和 metadata/collective 控制面；在当前容器中无法完整进入 dispatch/combine benchmark。
+
+为了拿到后续优化可对比的基线，本次绕开 Mooncake PG 控制面:
+- 控制面: gloo all_gather_object 交换 CUDA IPC handles。
+- 数据面: 直接调用 mooncake.ep.Buffer 的 dispatch/combine。
+- 实际路径: IBGDA disabled, IPC fast path enabled。
+
+关键运行日志:
+  ibgda_disabled=True fast=True
+
+二、持久化脚本
+
+脚本已保存到:
+
+  /output/benchmarks/mooncake_ep_ipc_bench.py
+
+脚本用途:
+- 绕开 Mooncake PG。
+- 使用 gloo 交换 CUDA IPC handle。
+- 直接测 Mooncake EP runtime 的 IPC fast path。
+
+典型运行命令:
+
+  export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libstdc++.so.6
+  export PYTHONPATH=/tmp/Mooncake_baseline/mooncake-wheel:/tmp/Mooncake_baseline/mooncake-wheel/tests
+  export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu:/output/local_abi0/usr/lib:/output/local/usr/lib/x86_64-linux-gnu/libibverbs:/output/local/usr/lib/x86_64-linux-gnu:/output/local/lib/x86_64-linux-gnu:/tmp/Mooncake_baseline/mooncake-wheel/mooncake:/tmp/mooncake_ep_baseline_dmabuf_build/mooncake-asio:/tmp/mooncake_ep_baseline_dmabuf_build/mooncake-integration:/usr/local/lib/python3.10/site-packages/torch/lib:/usr/local/cuda/lib64:/usr/local/cuda/targets/x86_64-linux/lib
+  export IBV_DRIVERS=mlx5
+
+  MASTER_ADDR=127.0.0.1 MASTER_PORT=19461 \
+  CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
+  MOONCAKE_EP_PROCS=8 \
+  MOONCAKE_EP_TOKENS=4096 \
+  MOONCAKE_EP_EXPERTS=256 \
+  MOONCAKE_EP_WARMUPS=3 \
+  MOONCAKE_EP_ITERS=5 \
+  python /output/benchmarks/mooncake_ep_ipc_bench.py
+
+注意:
+- 上面命令使用的是本次临时 clean Mooncake build 路径 /tmp/Mooncake_baseline 和 /tmp/mooncake_ep_baseline_dmabuf_build。
+- /tmp 不持久化；脚本已持久化，但后续复跑仍需要一个可 import mooncake.ep 的 Mooncake EP build。
+- 如果改用 /output/Mooncake 的产物，需要相应调整 PYTHONPATH 和 LD_LIBRARY_PATH。
+
+三、Mooncake EP IPC 测试环境
+
+硬件:
+- 8 x NVIDIA A800-SXM4-80GB
+- GPU-GPU topo: NV8
+- 容器内 RDMA HCA 可见: mlx5_0
+
+软件/构建:
+- clean Mooncake source: /openbayes/input/input0/Mooncake
+- clean Mooncake commit: ff7ceed [CI] Optimize ci fail-fast scheme (#1813)
+- 临时源码副本: /tmp/Mooncake_baseline
+- 临时构建: /tmp/mooncake_ep_baseline_dmabuf_build
+- torch: 2.4.0+cu121
+- CUDA arch: 8.0
+- WITH_EP=ON
+- USE_CUDA=ON
+- USE_INTRA_NVLINK=OFF
+- WITH_NVIDIA_PEERMEM=OFF
+- BUILD_UNIT_TESTS=OFF
+
+重要限制:
+- IBGDA / GPUDirect RDMA 不可用。
+- Mooncake 原始 PG 控制面无法作为本次性能基线。
+- 本结果只代表 Mooncake EP IPC data path，在控制面绕过 Mooncake PG 的条件下测得。
+
+四、Mooncake EP IPC 测试结果
+
+参数:
+- hidden=7168
+- topk=8
+- 8卡测试: experts=256
+- 2卡 smoke 测试: experts=288
+- dispatch 使用 BF16，不启用 FP8。
+- combine 使用 BF16。
+
+结果:
+
+ranks | tokens | buffer/rank | dispatch+combine avg | approx bandwidth
+2     | 128    | 2118 MB     | 1475 us              | 15.1 GB/s
+8     | 1024   | 15066 MB    | 2642 us              | 67.4 GB/s
+8     | 2048   | 30132 MB    | 4610 us              | 77.3 GB/s
+8     | 4096   | 60264 MB    | 8610 us              | 82.7 GB/s
+
+观察:
+- 8卡 IPC fast path 可以初始化并跑通。
+- tokens 从 1024 到 4096 增大时，approx bandwidth 从约 67.4 GB/s 提升到约 82.7 GB/s。
+- 4096 tokens 时每 rank EP buffer 已经约 60GB，继续到 8192 tokens 预计超过 A800 80GB 显存，不适合作为当前脚本的测试点。
+
+五、DeepEP 八卡高 Batch 参考结果
+
+引用文档:
+
+  /output/docs/DeepEP八卡高Batch性能测试_2026-06-14.txt
+
+DeepEP 测试参数:
+- 8 x A800-SXM4-80GB
+- intranode high-throughput normal kernels
+- hidden=7168
+- topk=8
+- experts=256
+- BF16 dispatch/combine
+
+DeepEP 主结果:
+
+tokens | layout kernel | dispatch time | dispatch BW | combine time | combine BW
+512    | 0.027 ms      | 284.17 us     | 137.22 GB/s | 297.84 us    | 130.92 GB/s
+4096   | 0.058 ms      | 1822.32 us    | 171.70 GB/s | 1885.65 us   | 165.94 GB/s
+8192   | 0.087 ms      | 3579.57 us    | 173.43 GB/s | 3681.81 us   | 168.62 GB/s
+16384  | 0.202 ms      | 7066.93 us    | 175.83 GB/s | 7206.40 us   | 172.42 GB/s
+32768  | 0.392 ms      | 14092.06 us   | 176.55 GB/s | 14232.73 us  | 174.80 GB/s
+
+六、同参数直接对比: 8卡, 4096 tokens, hidden=7168, topk=8, experts=256
+
+Mooncake EP IPC:
+- dispatch+combine avg: 8610 us
+- approx bandwidth: 82.7 GB/s
+
+DeepEP:
+- dispatch time: 1822.32 us
+- combine time: 1885.65 us
+- dispatch+combine time sum: 3707.97 us
+- dispatch BW: 171.70 GB/s
+- combine BW: 165.94 GB/s
+
+时间差:
+- Mooncake IPC dispatch+combine / DeepEP dispatch+combine sum
+- 8610 / 3707.97 = 2.32x
+
+也就是说，在这个 4096-token 对齐点上:
+- Mooncake EP IPC data path 约 8.61 ms。
+- DeepEP intranode high-throughput dispatch+combine 合计约 3.71 ms。
+- Mooncake 当前测得路径约为 DeepEP 的 2.3 倍耗时。
+
+七、口径差异和解释
+
+这个对比不是完全等价实现的 A/B:
+
+1. Mooncake 数字不是原始 test_mooncake_ep.py 完整输出。
+   - 原始测试卡在初始化/控制面，无法作为 baseline。
+   - 本次使用 gloo 交换 IPC metadata 后直接测 mooncake.ep.Buffer。
+
+2. Mooncake bandwidth 是脚本内 approximate bandwidth。
+   - 字节口径按 dispatch FP8 估算公式 + combine BF16 估算公式。
+   - 本次实际 dispatch 调用 use_fp8=False，因此 GB/s 数字只适合粗略观察趋势。
+   - 更稳妥的对比指标是 dispatch+combine wall time。
+
+3. DeepEP 文档中的 GB/s 是 DeepEP test_intranode.py 的 NVL 逻辑带宽。
+   - 它也不是物理 NVLink counter。
+   - 但 DeepEP 的 dispatch/combine 时间来自原始测试脚本，可作为更稳定的实现基线。
+
+八、当前可表达的 baseline
+
+建议后续文档或汇报中这样表述:
+
+  在当前 8x A800 容器环境中，Mooncake 原始 EP test 因缺少 GPUDirect RDMA
+  初始化条件无法直接跑出性能数。为了获得可比较的单机路径基线，我们绕开
+  Mooncake PG 控制面，仅测 Mooncake EP IPC data path。该路径确认进入
+  ibgda_disabled=True / fast=True 的 IPC fast path。8卡、4096 tokens、
+  hidden=7168、topk=8、experts=256 下，Mooncake EP IPC dispatch+combine
+  约 8.61 ms；同参数 DeepEP intranode high-throughput dispatch+combine
+  合计约 3.71 ms，Mooncake 当前 IPC 路径约慢 2.3 倍。
+
+九、后续建议
+
+1. 如果要测 Mooncake 原始 test_mooncake_ep.py:
+   - 需要宿主机提供 nvidia_peermem / nv_peer_mem，或者提供可用 CUDA DMA-BUF GPUDirect RDMA。
+   - 当前只有容器 root 权限基本无法补齐该条件。
+
+2. 如果目标是优化 intranode:
+   - 可以继续以 /output/benchmarks/mooncake_ep_ipc_bench.py 作为 Mooncake IPC data-path benchmark。
+   - 后续优化前后对比建议固定:
+     - ranks=8
+     - tokens=1024/2048/4096
+     - hidden=7168
+     - topk=8
+     - experts=256
+   - 优先比较 wall time，而不是只比较 GB/s。
+
+3. 如果要进一步严谨:
+   - 增加分离 dispatch 和 combine 的计时。
+   - 增加 correctness 对齐原始 test_mooncake_ep.py 的 full check。
+   - 增加 NVLink counter 或 Nsight 观测，区分逻辑带宽和物理链路利用率。

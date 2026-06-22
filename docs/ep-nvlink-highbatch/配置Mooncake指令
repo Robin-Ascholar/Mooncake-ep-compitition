@@ -1,0 +1,13 @@
+# 1. Mooncake配置
+export http_proxy=http://127.0.0.1:17890
+export https_proxy=http://127.0.0.1:17890
+export HTTP_PROXY=http://127.0.0.1:17890
+export HTTPS_PROXY=http://127.0.0.1:17890
+
+git config --global http.proxy http://127.0.0.1:17890
+git config --global https.proxy http://127.0.0.1:17890
+git config --global http.version HTTP/1.1
+git config --global submodule.recurse true
+
+2.codex配置
+export CODEX_HOME=/output/.codex

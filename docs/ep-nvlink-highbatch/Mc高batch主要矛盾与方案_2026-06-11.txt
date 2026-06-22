@@ -1,0 +1,595 @@
+MooncakeEP 高 Batch / 单机 NVLink 优化问题与尝试解决方案
+记录时间：2026-06-11
+仓库路径：/output/Mooncake
+文档路径：/output/docs
+
+一、这份记录的目的
+==================
+
+这份文档记录我们目前对 MooncakeEP 优化问题的阶段性判断。
+
+最核心的问题不是“机器没有 NVLink”，也不是“测试脚本参数还没调好”，而是：
+
+    我们想做的是单机多卡、高 batch、主要依赖 NVLink IPC 的 EP 吞吐优化；
+    但 Mooncake 当前 EP 的主要实现路线是 low-latency MoE EP，并且稳定路径明显围绕
+    HCA/RDMA/IBGDA 设计。NVLink IPC 分支虽然存在，但更像是嵌在 low-latency
+    kernel 里的备选传输分支，而不是一套独立、成熟、无需 RDMA 的高 batch EP 实现。
+
+因此，如果继续直接跑现有 test_mooncake_ep.py，很可能测到的不是我们真正关心的目标场景。
+更合理的方向是先明确现有实现的边界，再决定是否直接改代码做 NVLink-only / high-batch 路径。
+
+
+二、我们的目标场景
+================
+
+用户最初的目标是：
+
+1. 测试并优化 MooncakeEP 的性能。
+2. 目标倾向于高 batch 吞吐，而不是低延迟小 batch。
+3. 当前机器是单机 2 张 A800-SXM4-80GB。
+4. 用户预期单机 GPU 间通信主要走 NVLink IPC，不希望引入 RDMA。
+5. 用户已经明确：如果 high batch 场景不需要 RDMA，短期就先不加 RDMA。
+6. 云主机只有 /output/ 目录持久化，所以所有构建、安装、文档、产物都要尽量放在 /output/ 下。
+
+从系统目标看，单机多卡 high batch MoE EP 的瓶颈主要是 GPU 间数据搬运带宽。
+这种场景下，NVLink 是合理目标：
+
+- 同节点 GPU 之间，NVLink/P2P 比 TCP 合理得多。
+- RDMA 主要解决跨节点通信，或者有 HCA 的 GPU Direct RDMA 场景。
+- 如果 EP rank 全部在同一台机器内，理论上不需要 RDMA 才能做高速 GPU-GPU 数据交换。
+- 对 high batch 来说，吞吐优先，低延迟协议栈里的很多控制复杂度未必是第一优先级。
+
+
+三、本机硬件与基础验证结论
+========================
+
+已经确认这台机器的硬件条件并不是“没有 NVLink”。
+
+已验证现象包括：
+
+1. nvidia-smi 能看到 2 张 NVIDIA A800-SXM4-80GB。
+2. nvidia-smi nvlink --status 显示每张 GPU 有 8 条 NVLink，单链路 25 GB/s。
+3. PyTorch 中：
+   - torch.cuda.can_device_access_peer(0, 1) = True
+   - torch.cuda.can_device_access_peer(1, 0) = True
+4. 纯 PyTorch CUDA IPC 验证成功：
+   - GPU0 创建 tensor。
+   - 子进程/GPU1 通过 IPC handle 访问 GPU0 tensor。
+   - GPU1 修改值后，GPU0 能观察到变化。
+
+这说明：
+
+    单机 NVLink/P2P/IPC 基础能力是存在的。
+
+所以目前问题不在硬件 NVLink 不可用，而在 MooncakeEP 当前软件路径没有完整适配
+“无 RDMA + 单机 NVLink IPC + high batch EP”这个目标组合。
+
+
+四、MooncakeEP 当前实现的真实定位
+===============================
+
+从文档、测试和代码三方面看，MooncakeEP 当前主要定位是 low-latency MoE EP。
+
+1. 文档信号
+-----------
+
+文件：
+    /output/Mooncake/docs/source/python-api-reference/ep-backend.md
+
+关键内容：
+    Mooncake EP is an adaption of DeepEP ...
+    fast data transfer with IBGDA ...
+    designed as a critical component for large-scale, latency-sensitive MoE inference.
+
+并且文档明确写着：
+    Mooncake EP currently supports only the low-latency transfer mode.
+
+这句话非常关键。它说明当前公开文档中的 EP 并没有声明支持 normal/high-throughput
+或者 high batch transfer mode。
+
+2. 测试脚本信号
+---------------
+
+测试入口：
+    /output/Mooncake/mooncake-wheel/tests/test_mooncake_ep.py
+
+默认参数：
+    num_tokens = 128
+    hidden = 7168
+    num_topk = 8
+    num_experts = 288
+    num_processes = 2
+
+这个测试更像 DeepEP low_latency_dispatch / low_latency_combine 的正确性与性能测试。
+它会做 dispatch/combine 正确性检查、FP8 分支、zero_copy 分支、return_recv_hook 分支等。
+
+num_tokens=128 不是典型 high batch 压吞吐测试参数。
+
+3. API 命名与文档信号
+--------------------
+
+文档里写 Buffer.dispatch / Buffer.combine 的签名类似 DeepEP 的：
+
+    low_latency_dispatch
+    low_latency_combine
+
+这进一步说明 MooncakeEP 当前对齐的是 DeepEP low-latency API。
+
+4. C++/CUDA 代码信号
+-------------------
+
+核心文件：
+    /output/Mooncake/mooncake-ep/src/mooncake_ep_buffer.cpp
+    /output/Mooncake/mooncake-ep/src/mooncake_ep_kernel.cu
+    /output/Mooncake/mooncake-ep/include/mooncake_ep_buffer.h
+    /output/Mooncake/mooncake-wheel/mooncake/mooncake_ep_buffer.py
+
+dispatch/combine 内部使用的宏和逻辑明显是 low-latency send/recv phase：
+
+    LOW_LATENCY_SEND_PHASE
+    LOW_LATENCY_RECV_PHASE
+
+kernel 中注释大量使用 IBGDA sends。
+
+结论：
+
+    MooncakeEP 当前主线不是 high batch EP，而是 low-latency EP。
+
+
+五、NVLink 在当前 EP 中到底有没有
+==============================
+
+有，但不是我们想要的那种完整成熟路径。
+
+在 mooncake-ep/src/mooncake_ep_kernel.cu 中可以看到：
+
+    nvlink_available
+    ipc_peer_ptrs
+
+kernel 会根据目标 rank 判断：
+
+    if (nvlink_available[dst_rank] != 0) {
+        使用 ipc_peer_ptrs[dst_rank] 计算对端 GPU buffer 地址；
+        然后直接写 peer GPU memory；
+    } else {
+        使用 IBGDA/RDMA write 或 atomic；
+    }
+
+也就是说：
+
+    MooncakeEP 不是完全没有 NVLink IPC。
+    它确实有一个 intra-node P2P/IPC 分支。
+
+但这个分支的问题是：
+
+1. 它不是独立的 NVLink-only EP 后端。
+2. 它没有单独的 high batch buffer layout 和调度策略。
+3. 它被嵌在 low-latency EP kernel 里。
+4. 外层初始化仍然强烈假设 HCA/RDMA/IBGDA 存在。
+5. 在无 RDMA 机器上，它可能还没走到 IPC handle exchange 就先失败。
+6. 当前测试脚本也不是为 high batch NVLink-only 吞吐设计的。
+
+所以更准确的描述是：
+
+    现有 EP 有 NVLink 分支，但它更像 low-latency 路线里的 fallback/shortcut。
+    它不是一个完整成熟的“单机 NVLink high-batch EP 实现”。
+
+
+六、为什么上游机器可能能跑，而我们这里跑不通
+========================================
+
+这个问题之前用户提出过：既然代码能被 pull 上来，原始机器上应该测试过成功，为什么我们不行？
+
+目前判断是：上游测试环境和我们机器的关键差别很可能不是 GPU 是否支持 NVLink，而是是否有
+RDMA/HCA/IBGDA 能力。
+
+1. 原始代码对 HCA 的硬依赖
+-------------------------
+
+原始代码中 MooncakeEpBuffer::init_ibgda() 会通过 ibv_get_device_list 查找 RDMA 设备。
+如果找不到和 preferred_hca 匹配的 device，原始逻辑会直接 throw：
+
+    Device matching name '<device_name>' not found.
+
+这说明原始路径默认认为会有 HCA。
+
+我们本机日志里曾看到类似结论：
+
+    No RDMA devices found
+    Found 0 HCAs
+    Preferred HCA list is empty
+
+也就是说，本机并没有 MooncakeEP 原始 low-latency 主路径期待的 HCA/RDMA 环境。
+
+2. 上游成功条件可能是 IBGDA/RDMA path 成功
+----------------------------------------
+
+Mooncake 文档强调：
+
+    fast data transfer with IBGDA
+    latency-sensitive MoE inference
+
+因此上游 test_mooncake_ep.py 很可能是在有 HCA、IBGDA、GPUDirect RDMA 条件的机器上通过的。
+在那种环境下，初始化 IBGDA 成功，QP、MR、rkey、raddr 都可以正常交换，low-latency kernel 的
+RDMA 分支可以工作。
+
+3. 我们的机器是“有 NVLink、没 RDMA”
+----------------------------------
+
+这个环境对我们目标是合理的，但对当前 MooncakeEP 原始实现不是最顺滑的路径。
+
+原始实现的外层逻辑是：
+
+    初始化 Mooncake EP Buffer
+    获取 preferred_hca
+    初始化 IBGDA
+    交换 RDMA 地址/key/QP 信息
+    然后再交换 NVLink IPC handles
+    dispatch/combine kernel 中按 nvlink_available 决定走 NVLink 或 RDMA
+
+问题在于：
+
+    如果没有 HCA，原始逻辑可能在 init_ibgda 阶段直接失败。
+    这样即使机器支持 NVLink，也没有机会进入后续 IPC 分支。
+
+这就是“硬件支持 NVLink”和“软件路径能用 NVLink-only 跑 EP”之间的区别。
+
+
+七、我们已经做过的尝试与结果
+==========================
+
+注意：下面提到的一些改动是调查性改动，不应该直接视为最终方案。
+
+1. 构建与环境准备
+----------------
+
+在 /output/Mooncake 下完成了 MooncakeEP 相关构建。
+
+重要路径：
+
+    /output/Mooncake/build_ep
+    /output/Mooncake/build_ep_abi0
+    /output/Mooncake/mooncake-wheel
+    /output/local
+    /output/local_abi0
+
+运行时需要注意：
+
+    /usr/local/lib/libstdc++.so.6 太旧，缺 GLIBCXX_3.4.30。
+    需要 LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libstdc++.so.6。
+
+Python/Torch 环境：
+
+    torch 2.4.0+cu121
+
+构建配置里包括：
+
+    USE_CUDA=ON
+    WITH_EP=ON
+    USE_INTRA_NVLINK=ON
+    USE_MNNVL=OFF
+    USE_TCP=ON
+    ENABLE_MULTI_PROTOCOL=OFF
+    TORCH_CUDA_ARCH_LIST=8.0
+
+2. 验证 NVLink/P2P/IPC
+---------------------
+
+用 nvidia-smi 和 PyTorch 验证了硬件 NVLink、P2P 和 CUDA IPC 可用。
+
+结论：
+
+    本机 GPU 间直接访问能力没有问题。
+
+3. 尝试 TCP fallback
+-------------------
+
+加过 MC_FORCE_TCP 相关实验逻辑，让 Mooncake 避开部分 IPC handle 交换，尝试走 TCP fallback。
+
+现象：
+
+    日志显示 Using TCP transport (MC_FORCE_TCP set)。
+    test_mooncake_ep.py 长时间运行没有正常输出带宽。
+    另一个 probe 中 CPU group barrier 能工作，但 Mooncake CUDA group all_gather 会挂住。
+
+结论：
+
+    TCP fallback 不是我们目标路径。
+    在当前 EP 测试中也不可靠。
+    即使 TCP 能跑，性能也不代表 high batch NVLink 目标。
+
+4. 尝试 MC_INTRANODE_NVLINK
+--------------------------
+
+我们尝试让 Transfer Engine 安装 TCP + nvlink_intra。
+
+现象：
+
+    日志显示 Using TCP + Intra-Node NVLink transport (MC_INTRANODE_NVLINK set)。
+    但后续出现 corrupted segment descriptor、empty shm_name、task.slice_count assert 等问题。
+
+分析：
+
+    PG/Backend 会注册 GPU 数据 buffer，也会注册 CPU 控制/同步 buffer。
+    TransferEngineImpl::registerLocalMemory() 会把每个 buffer 注册到所有已安装 transport。
+    nvlink_intra 只适合 CUDA device memory。
+    CPU/control buffer 没有 CUDA IPC handle，无法生成有效 shm_name。
+    如果简单把 nvlink_intra 对 CPU memory 的错误改成 return 0，可能会让初始化继续，
+    但会留下空 metadata，后面更容易在传输时崩溃。
+
+结论：
+
+    这不是一个简单改 return code 就能解决的问题。
+    需要从设计上区分 CPU 控制通道和 GPU 数据通道。
+
+5. 临时修改过的文件
+------------------
+
+当前仓库有以下本地 modified 文件：
+
+    mooncake-ep/src/mooncake_ep_buffer.cpp
+    mooncake-pg/include/mooncake_backend.h
+    mooncake-pg/src/connection_poller.cpp
+    mooncake-transfer-engine/src/transfer_engine_impl.cpp
+    mooncake-transfer-engine/src/transport/intranode_nvlink_transport/intranode_nvlink_transport.cpp
+    mooncake-wheel/mooncake/mooncake_ep_buffer.py
+
+这些修改中，有些是为了让无 RDMA 环境继续往下跑，有些是为了调查 TCP/NVLink fallback。
+当前不建议把这些修改直接当成最终方案。
+
+
+八、目前的主要矛盾
+================
+
+可以把主要矛盾总结成一句话：
+
+    我们要做的是“无 RDMA、单机 NVLink、高 batch EP 吞吐”；
+    但 Mooncake 当前 EP 是“有 HCA/RDMA/IBGDA 假设的 low-latency EP”，
+    NVLink 只是其中一个内嵌分支，没有形成完整 high batch 后端。
+
+展开来看，有几个具体矛盾：
+
+1. 目标传输模式不一致
+--------------------
+
+我们的目标：
+
+    高 batch
+    高吞吐
+    单机 GPU-GPU
+    NVLink IPC
+    不依赖 RDMA
+
+现有 MooncakeEP：
+
+    low-latency
+    小 token 默认测试
+    IBGDA/RDMA 主路径
+    文档声明 only low-latency transfer mode
+
+2. 初始化假设不一致
+------------------
+
+我们的机器：
+
+    有 NVLink
+    没有 HCA/RDMA
+
+现有 EP 初始化：
+
+    先找 preferred_hca
+    init_ibgda
+    交换 raddr/rkey/QP
+    然后才处理 NVLink IPC handles
+
+所以“没有 HCA”会让 EP 很早失败。
+
+3. 数据通道和控制通道没有正确拆分
+--------------------------------
+
+high batch NVLink-only 场景下，合理设计应该是：
+
+    GPU 数据 buffer 走 NVLink IPC
+    CPU 控制/同步 buffer 走 TCP 或进程间共享机制
+    metadata 能明确描述不同 buffer 使用不同 protocol
+
+但当前 Transfer Engine / PG 路径中，registerLocalMemory 很容易把 CPU/GPU buffer 都注册到同一组
+transport，导致 nvlink_intra 尝试处理 CPU memory，产生无效 metadata。
+
+4. transport 选择粒度不够
+------------------------
+
+当前 classic Transfer Engine 的 MultiTransport 选择更像是按 segment/protocol 来选 transport。
+但我们需要的是更细粒度的：
+
+    某些 buffer 是 CPU control，用 TCP。
+    某些 buffer 是 CUDA data，用 nvlink_intra。
+    同一个进程/同一个 rank 里可能同时需要多种 protocol。
+
+如果没有清晰的 buffer-level protocol 元数据和选择策略，就会出现：
+
+    CPU buffer 被 nvlink_intra 注册。
+    GPU buffer 可能被 TCP fallback 处理。
+    segment descriptor 和实际 buffer 类型不匹配。
+
+5. 测试脚本不能代表目标场景
+--------------------------
+
+test_mooncake_ep.py 默认 num_tokens=128，更适合验证 low-latency dispatch/combine。
+
+如果直接把它当 high batch benchmark，会有两个问题：
+
+    即使跑通，也不能说明 high batch 性能。
+    如果跑不通，也不能简单判断 NVLink 硬件或高 batch 方案不可行。
+
+
+九、是否还值得继续跑现有 test_mooncake_ep.py
+==========================================
+
+我的判断：作为 high batch NVLink 优化目标，不太值得继续把现有 test_mooncake_ep.py 当主线。
+
+原因：
+
+1. 文档明确说 EP only supports low-latency transfer mode。
+2. 默认测试参数不是 high batch。
+3. 原始代码对 HCA/RDMA/IBGDA 有强依赖。
+4. 本机没有 RDMA，测试失败主要反映的是环境和实现假设不匹配。
+5. TCP fallback 不代表目标性能。
+6. nvlink_intra 的 Transfer Engine 路径目前遇到了 CPU/GPU buffer 混注册问题。
+
+可以保留它作为 correctness 参考，但不建议继续花很多时间让它在当前机器上原样跑通。
+
+
+十、后续如果要改代码，推荐方向
+============================
+
+如果决定继续做优化，建议目标不要写成“修好现有测试脚本”，而应该写成：
+
+    实现一个单机 NVLink-only 的 high batch MooncakeEP 数据通路。
+
+推荐分阶段做。
+
+阶段 1：确定最小目标
+-------------------
+
+先只支持：
+
+    单机
+    多 GPU
+    rank 数 <= 本机 GPU 数
+    CUDA IPC / P2P 全连通
+    不支持跨节点
+    不支持 RDMA
+    不支持 rank 跨机器
+    先不处理复杂 fault tolerance
+
+这样可以避免一开始就陷入 Mooncake 原本的分布式容错和多 transport 复杂度。
+
+阶段 2：从 EP 层拆出 NVLink-only 初始化
+-------------------------------------
+
+当前 EP 的 Python/C++ 初始化顺序不适合无 RDMA 场景。
+
+建议增加显式模式，例如：
+
+    MC_EP_TRANSPORT=nvlink_only
+
+在这个模式下：
+
+    不调用 init_ibgda。
+    不要求 preferred_hca。
+    不交换 raddr/rkey/QP。
+    只交换 CUDA IPC handles。
+    只允许同节点 rank。
+    如果任意 pair 不能 P2P/IPC，直接报清晰错误。
+
+这比让 init_ibgda 失败后 fallback 更干净。
+
+阶段 3：复用现有 kernel 的 NVLink 分支做最小可行版本
+--------------------------------------------------
+
+因为现有 kernel 已经有 nvlink_available/ipc_peer_ptrs 分支，所以第一版可以尝试复用它：
+
+    所有 dst_rank 都必须 nvlink_available == 1。
+    kernel 永远不进入 IBGDA branch。
+    qps/rkeys/raddrs 可以不作为有效依赖。
+
+但这需要认真检查：
+
+    kernel 中是否还有隐含使用 raddr/rkey/qp_devctxs 的路径。
+    signal buffer 是否都能通过 IPC peer ptr 写到对端。
+    active_ranks/failure recovery 逻辑是否依赖 RDMA atomic 语义。
+
+阶段 4：单独做 high batch 参数和 benchmark
+-----------------------------------------
+
+不要直接使用 test_mooncake_ep.py 的默认 num_tokens=128。
+
+应该新增或改造 benchmark，例如：
+
+    num_tokens 从 128 扩到 512、1024、2048、4096 等。
+    关注 dispatch/combine 总吞吐。
+    区分 dispatch 和 combine。
+    记录 GB/s、avg/min/max latency。
+    关闭不必要的 correctness 大循环。
+    分别测试 BF16 和 FP8。
+
+阶段 5：如果走 Transfer Engine / PG，要拆通道
+------------------------------------------
+
+如果后续仍希望通过 Mooncake PG/Transfer Engine 做集成，则需要解决更底层的问题：
+
+    CPU control buffer 不能注册成 nvlink_intra。
+    GPU data buffer 应该注册成 nvlink_intra。
+    TCP 可以作为 CPU/control channel。
+    protocol 选择要按 buffer/memory type，而不是粗粒度 segment。
+
+这可能需要修改：
+
+    TransferEngineImpl::registerLocalMemory
+    MultiTransport::selectTransport
+    transfer metadata 的 protocol 描述
+    PG 中 send/recv/control buffer 的注册方式
+
+这是较大的设计改造，不建议用简单 hack 修。
+
+
+十一、不建议采用的方案
+====================
+
+1. 不建议只把 nvlink_intra 遇到 CPU memory 时从 return -1 改成 return 0
+
+原因：
+
+    这样可能让初始化继续，但 metadata 可能是空的。
+    后续会出现 corrupted segment descriptor、empty shm_name、slice_count assert 等更隐蔽的问题。
+
+2. 不建议把 TCP fallback 当成性能路径
+
+原因：
+
+    TCP 不符合单机 GPU-GPU high batch 目标。
+    当前 fallback 在 Mooncake CUDA group all_gather 上也观察到挂住。
+
+3. 不建议继续围绕原始 test_mooncake_ep.py 调参数来证明 high batch
+
+原因：
+
+    这个测试本身是 low-latency 风格。
+    默认 num_tokens=128。
+    即使跑通也不代表目标场景。
+
+4. 不建议把“有 NVLink 分支”理解成“NVLink high batch 已成熟”
+
+原因：
+
+    现有 NVLink 分支是嵌在 IBGDA/low-latency kernel 里的。
+    外层初始化和测试仍然不是 NVLink-only high batch 设计。
+
+
+十二、阶段性结论
+==============
+
+目前最重要的判断是：
+
+    MooncakeEP 当前不是没有 NVLink，而是没有成熟的、独立的、面向单机 high batch 的
+    NVLink-only EP 路径。
+
+这台机器的硬件条件适合做单机 NVLink high batch 优化；问题在于现有 MooncakeEP 软件实现
+主要服务于 low-latency + IBGDA/RDMA 场景。
+
+因此后续工作重点应该从“让原始测试脚本在无 RDMA 机器上跑通”转向：
+
+    明确新增或改造一个 NVLink-only EP path；
+    去掉对 HCA/RDMA 的初始化依赖；
+    拆分 CPU control 与 GPU data transport；
+    新建 high batch benchmark；
+    以单机 NVLink 吞吐为核心指标。
+
+如果后续要写代码，建议先做最小闭环：
+
+    2 rank / 2 GPU / 单机 / NVLink IPC / 不走 RDMA / 不走 TCP 数据面 /
+    dispatch + combine correctness + high batch benchmark。
+
+这个闭环跑通之后，再考虑把 fault tolerance、active_ranks、PG 集成和多 transport 元数据补完整。
+

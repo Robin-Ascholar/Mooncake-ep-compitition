@@ -1,0 +1,215 @@
+DeepEP 八卡高 Batch 性能测试记录
+日期: 2026-06-14
+记录时间: 2026-06-14 03:22:20 UTC
+
+一、测试目标
+
+本次测试目标是在 8 x A800-SXM4-80GB 环境下测试 DeepEP intranode high-throughput normal kernels，观察高 batch 场景下的性能、稳定性和 topk 敏感性。
+
+本次测试范围:
+- 8 卡单机 intranode
+- BF16 dispatch/combine
+- DeepEP test_intranode.py
+- num_experts=256
+- hidden=7168
+- 主要测试 topk=8，高 batch token 数扩展到 32768
+
+本次不测试:
+- internode/RDMA 路径
+- low-latency 路径
+- NVSHMEM 路径
+- FP8 dispatch
+- Mooncake EP 实现
+
+二、环境与依赖隔离
+
+本次继续使用 DeepEP 独立 venv，避免和 Mooncake 依赖混用。
+
+DeepEP venv:
+
+/output/DeepEP/.venv-deepep
+
+关键隔离原则:
+- DeepEP wheel 安装在 /output/DeepEP/.venv-deepep
+- 没有把 DeepEP 安装到系统 Python
+- 没有使用 Mooncake 的 /output/local 作为 LD_LIBRARY_PATH
+- 没有修改 Mooncake 目录
+- 运行时使用 PYTHONNOUSERSITE=1
+
+运行时 LD_LIBRARY_PATH:
+
+/usr/local/nvidia/lib:/usr/local/nvidia/lib64
+
+三、硬件与软件环境
+
+GPU:
+- 8 x NVIDIA A800-SXM4-80GB
+- 每张卡显存 81920 MiB
+- MIG disabled
+- 测试前无其他 GPU 进程占用
+
+PyTorch:
+- torch 2.4.0+cu121
+- torch CUDA 12.1
+- torch.cuda.device_count() = 8
+
+CUDA/NVIDIA:
+- NVIDIA Driver 580.126.20
+- nvidia-smi 显示 CUDA Version 13.0
+- nvcc/PyTorch 使用 CUDA 12.1 生态
+
+DeepEP:
+- deep_ep 来自 /output/DeepEP/.venv-deepep/lib/python3.10/site-packages/deep_ep
+- deep_ep_cpp 来自 /output/DeepEP/.venv-deepep/lib/python3.10/site-packages/deep_ep_cpp.cpython-310-x86_64-linux-gnu.so
+- Buffer.is_sm90_compiled() = False
+
+构建口径:
+- A800 是 SM80，因此使用 SM80 BF16 构建
+- DISABLE_SM90_FEATURES=1
+- TORCH_CUDA_ARCH_LIST=8.0
+- DISABLE_AGGRESSIVE_PTX_INSTRS=1
+- 未设置 NVSHMEM_DIR
+- NVSHMEM 未启用，因此 internode 和 low-latency features disabled
+
+四、拓扑检查
+
+PyTorch P2P 检查:
+- 8 卡两两 P2P 全通
+
+nvidia-smi topo -m:
+- 任意 GPU 两两之间均显示 NV8
+
+NVLink status:
+- 每张 GPU 有 Link 0-7
+- 每条 link 显示 25 GB/s
+
+解释:
+- 单条 NVLink 是 25 GB/s
+- 单张 A800-SXM4 有 8 条 NVLink
+- 单卡单向聚合标称带宽约 8 * 25 GB/s = 200 GB/s
+
+五、测试命令模板
+
+通用命令:
+
+env PYTHONNOUSERSITE=1 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 MASTER_ADDR=127.0.0.1 MASTER_PORT=<port> WORLD_SIZE=1 RANK=0 LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64 \
+  /output/DeepEP/.venv-deepep/bin/python /output/DeepEP/tests/test_intranode.py \
+  --num-processes 8 --num-tokens <tokens> --hidden 7168 --num-topk <topk> --num-experts 256
+
+主要测试参数:
+- num_processes=8
+- hidden=7168
+- num_experts=256
+- topk=8
+- tokens=512, 4096, 8192, 16384, 32768
+
+额外解释性测试:
+- 4096 tokens, topk=8 复跑
+- 4096 tokens, topk=4
+- 4096 tokens, topk=1
+
+六、主测试结果: topk=8
+
+所有测试 correctness 均通过。
+
+tokens | layout kernel | best dispatch | dispatch time | best combine | combine time
+512    | 0.027 ms      | 137.22 GB/s   | 284.17 us     | 130.92 GB/s  | 297.84 us
+4096   | 0.058 ms      | 171.70 GB/s   | 1822.32 us    | 165.94 GB/s  | 1885.65 us
+8192   | 0.087 ms      | 173.43 GB/s   | 3579.57 us    | 168.62 GB/s  | 3681.81 us
+16384  | 0.202 ms      | 175.83 GB/s   | 7066.93 us    | 172.42 GB/s  | 7206.40 us
+32768  | 0.392 ms      | 176.55 GB/s   | 14092.06 us   | 174.80 GB/s  | 14232.73 us
+
+观察:
+- 512 tokens 时固定开销明显，逻辑带宽较低。
+- 从 4096 tokens 开始，dispatch/combine 进入较高带宽区间。
+- 8192、16384、32768 tokens 继续略有提升，但提升幅度逐渐变小。
+- 16384 到 32768 的提升很小，说明 16K tokens 附近已经接近高 batch 平台期。
+
+七、稳定性复跑
+
+参数:
+- tokens=4096
+- topk=8
+
+首次结果:
+- dispatch: 171.70 GB/s, 1822.32 us
+- combine: 165.94 GB/s, 1885.65 us
+
+复跑结果:
+- dispatch: 171.84 GB/s, 1820.90 us
+- combine: 166.28 GB/s, 1881.80 us
+
+结论:
+- 4096 tokens, topk=8 的复跑结果与首次结果非常接近。
+- 当前 8 卡 DeepEP intranode 测试稳定性较好。
+
+八、topk 敏感性测试
+
+固定:
+- tokens=4096
+- hidden=7168
+- num_experts=256
+- num_processes=8
+
+结果:
+
+topk | layout kernel | best dispatch | dispatch time | best combine | combine time
+8    | 0.058 ms      | 171.70 GB/s   | 1822.32 us    | 165.94 GB/s  | 1885.65 us
+4    | 0.040 ms      | 168.00 GB/s   | 1164.62 us    | 158.69 GB/s  | 1232.97 us
+1    | 0.030 ms      | 148.12 GB/s   | 398.17 us     | 104.83 GB/s  | 562.61 us
+
+观察:
+- topk 从 8 降到 4，实际时间明显降低，因为通信/路由数据量下降。
+- 但逻辑 GB/s 没有提升，反而略降，说明固定开销占比变大。
+- topk=1 时 combine 逻辑带宽下降明显，说明稀疏路由下 high-throughput kernel 更难摊薄固定开销。
+- DeepEP high-throughput 路径更适合足够大的 batch 和足够密集的 token/expert 路由。
+
+九、与两卡测试的差异
+
+两卡测试曾出现 16K tokens 下 dispatch 约 215 GB/s 的逻辑带宽。
+
+8 卡高 batch 平台期约为:
+- dispatch: 175-177 GB/s
+- combine: 172-175 GB/s
+
+这个差异是合理的:
+- 8 卡 all-to-all peer 更多
+- 多 rank 同步和 layout 复杂度更高
+- 每个 rank 的数据分布更复杂
+- tuning 最优 chunk 与两卡不同
+- 8 卡更接近真实 EP intranode 通信压力
+
+因此，不应简单用两卡结果外推 8 卡结果。
+
+十、带宽口径说明
+
+DeepEP test_intranode.py 打印的 "GB/s (NVL)" 是逻辑带宽，不是物理 NVLink counter。
+
+脚本口径近似为:
+
+dispatch_bf16_nvl_recv_bytes = recv_x.numel() * 2
+bandwidth = dispatch_bf16_nvl_recv_bytes / kernel_time
+
+combine 使用类似逻辑字节口径。
+
+因此:
+- 该数字适合比较不同 batch、topk、chunk config 的趋势。
+- 该数字不等价于真实 NVLink 链路 payload bytes / time。
+- 如果要证明物理链路利用率，需要补充 NVLink counter、Nsight 或独立 P2P/all-to-all microbenchmark。
+
+十一、当前结论
+
+8 卡 DeepEP intranode high-batch baseline 已完成。
+
+核心结论:
+- 8 卡 A800 环境 DeepEP intranode BF16 路径可以稳定跑通。
+- 4096 tokens 后进入高带宽区间。
+- 16K tokens 附近基本进入平台期。
+- 32768 tokens 只带来很小增益，不必继续盲目增大 batch。
+- topk 越小，运行时间下降，但逻辑带宽下降，说明固定开销占比更高。
+- 4096 tokens 复跑稳定，说明当前测试数据有较好可复现性。
+
+建议后续如果继续深入:
+- 对当前结果补 NVLink counter 物理口径。
+- 如果需要对比 Mooncake EP，应使用相同 tokens/topk/hidden/num_experts。
+- 如果要测试 internode 或 low-latency，需要单独准备 NVSHMEM，并继续保持与 Mooncake 依赖隔离。
