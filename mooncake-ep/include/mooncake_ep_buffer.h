@@ -5,6 +5,8 @@
 #include <cuda_bf16.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <mooncake_ibgda/memheap.h>
 #include <mooncake_ibgda/mlx5gda.h>
@@ -15,6 +17,31 @@
 #include <torch/torch.h>
 
 namespace mooncake {
+
+inline size_t ep_align_up_size(size_t value, size_t alignment) {
+    return (value + alignment - 1) / alignment * alignment;
+}
+
+inline size_t compact_dispatch_buffer_size_hint(
+    int num_max_dispatch_tokens_per_rank, int hidden, int num_ranks) {
+    const int max_topk = 8;
+    const size_t max_recv_selections =
+        static_cast<size_t>(num_ranks) *
+        static_cast<size_t>(num_max_dispatch_tokens_per_rank) * max_topk;
+    const size_t max_local_selections =
+        static_cast<size_t>(num_max_dispatch_tokens_per_rank) * max_topk;
+    const size_t compact_meta_bytes =
+        ep_align_up_size(128ULL + (1 + static_cast<size_t>(num_ranks) * 2) *
+                                      sizeof(int) +
+                             max_local_selections * sizeof(int) * 2 +
+                             max_recv_selections * sizeof(int) * 3,
+                         128ULL);
+    const size_t compact_x_bytes =
+        ep_align_up_size(max_recv_selections * hidden * sizeof(nv_bfloat16),
+                         NUM_BUFFER_ALIGNMENT_BYTES);
+    return 2 * ep_align_up_size(compact_meta_bytes + compact_x_bytes,
+                                NUM_BUFFER_ALIGNMENT_BYTES);
+}
 
 struct BufferLayout {
     int* rdma_send_signal_buffer;
@@ -103,6 +130,9 @@ struct MooncakeEpBuffer {
     void** ipc_peer_ptrs_host = nullptr;
     void** ipc_peer_ptrs = nullptr;
     bool p2p_ipc_all_enabled_ = false;
+    bool nvlink_only_ = false;
+    int nvlink_dispatch_seq_ = 1;
+    int nvlink_combine_seq_ = 1;
 
     // Stream for communication
     at::cuda::CUDAStream comm_stream;
@@ -124,6 +154,22 @@ struct MooncakeEpBuffer {
              int num_experts, int timeout_us, bool use_fp8, bool async,
              bool return_recv_hook);
 
+    std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
+               torch::Tensor, torch::Tensor, int, int,
+               std::optional<EventHandle>>
+    compact_dispatch(const torch::Tensor& x, const torch::Tensor& topk_idx,
+                     torch::Tensor& active_ranks,
+                     int num_max_dispatch_tokens_per_rank, int num_experts,
+                     bool async);
+
+    std::tuple<torch::Tensor, std::optional<EventHandle>>
+    compact_combine(const torch::Tensor& topk_idx,
+                    const torch::Tensor& topk_weights,
+                    torch::Tensor& active_ranks,
+                    int num_max_dispatch_tokens_per_rank, int num_experts,
+                    int dispatch_buffer_idx, int dispatch_done_seq,
+                    bool async, const std::optional<torch::Tensor>& out);
+
     std::tuple<torch::Tensor, std::optional<EventHandle>,
                std::optional<std::function<void()>>>
     combine(const torch::Tensor& x, const torch::Tensor& topk_idx,
@@ -141,6 +187,8 @@ struct MooncakeEpBuffer {
     bool ibgda_disabled() { return ibgda_disabled_; }
 
     bool is_roce() { return is_roce_; }
+
+    bool is_nvlink_only() { return nvlink_only_; }
 
     // Decide whether EP can safely run CUDA kernels (\"fast-path\").
     //
@@ -184,15 +232,18 @@ struct MooncakeEpBuffer {
                    const std::vector<int>& active_ranks_mask);
 
     std::tuple<int64_t, int32_t> get_mr_info() {
+        EP_HOST_ASSERT(!nvlink_only_ && mr != nullptr);
         return {(int64_t)mr->addr, (int32_t)mr->rkey};
     }
 
     std::tuple<int64_t, int64_t> get_gid() {
+        EP_HOST_ASSERT(!nvlink_only_);
         return {(int64_t)gid.global.subnet_prefix,
                 (int64_t)gid.global.interface_id};
     }
 
     std::vector<int32_t> get_local_qpns() {
+        EP_HOST_ASSERT(!nvlink_only_);
         std::vector<int32_t> local_qpns;
         for (int i = 0; i < USE_QP_COUNT; ++i) {
             local_qpns.push_back((int32_t)qps[i]->qpn);
@@ -201,6 +252,7 @@ struct MooncakeEpBuffer {
     }
 
     std::vector<int32_t> get_local_lids() {
+        EP_HOST_ASSERT(!nvlink_only_);
         std::vector<int32_t> local_lids;
         for (int i = 0; i < USE_QP_COUNT; ++i) {
             local_lids.push_back((int32_t)qps[i]->port_attr.lid);
@@ -217,6 +269,45 @@ struct MooncakeEpBuffer {
 inline size_t get_ep_buffer_size_hint(int num_max_dispatch_tokens_per_rank,
                                       int hidden, int num_ranks,
                                       int num_experts) {
+    const char* transport = std::getenv("MC_EP_TRANSPORT");
+    if (transport != nullptr && std::strcmp(transport, "nvlink_only") == 0) {
+        const int max_topk = 8;
+        const size_t msg_bytes =
+            ((static_cast<size_t>(hidden) * sizeof(nv_bfloat16) +
+              sizeof(int4) + NUM_BUFFER_ALIGNMENT_BYTES - 1) /
+             NUM_BUFFER_ALIGNMENT_BYTES) *
+            NUM_BUFFER_ALIGNMENT_BYTES;
+        const size_t max_messages =
+            static_cast<size_t>(num_ranks) *
+            static_cast<size_t>(num_max_dispatch_tokens_per_rank) * max_topk;
+        const size_t metadata_bytes = 64ULL * 1024 * 1024;
+        size_t total_bytes = 2 * max_messages * msg_bytes + metadata_bytes;
+        const char* compact_dispatch = std::getenv("MC_EP_COMPACT_DISPATCH");
+        if (compact_dispatch != nullptr &&
+            std::strcmp(compact_dispatch, "0") != 0) {
+            return compact_dispatch_buffer_size_hint(
+                num_max_dispatch_tokens_per_rank, hidden, num_ranks);
+        }
+        const char* direct_dispatch = std::getenv("MC_EP_DIRECT_DISPATCH");
+        if (direct_dispatch != nullptr &&
+            std::strcmp(direct_dispatch, "0") != 0) {
+            const int num_local_experts = num_experts / num_ranks;
+            const size_t direct_x_bytes =
+                static_cast<size_t>(num_local_experts) * num_ranks *
+                num_max_dispatch_tokens_per_rank * hidden *
+                sizeof(nv_bfloat16);
+            const size_t direct_src_info_bytes =
+                static_cast<size_t>(num_local_experts) * num_ranks *
+                num_max_dispatch_tokens_per_rank * sizeof(int);
+            const size_t direct_meta_bytes =
+                1024ULL * 1024ULL +
+                static_cast<size_t>(num_local_experts) * num_ranks *
+                    (sizeof(int) * 2 + sizeof(int64_t));
+            total_bytes += 2 * (direct_x_bytes + direct_src_info_bytes +
+                                direct_meta_bytes);
+        }
+        return total_bytes;
+    }
     return BufferPair(nullptr, num_max_dispatch_tokens_per_rank, hidden,
                       num_ranks, num_experts)
         .total_bytes;

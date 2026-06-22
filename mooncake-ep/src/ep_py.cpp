@@ -23,6 +23,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::class_<MooncakeEpBuffer>(m, "Buffer")
         .def(py::init<int, int, int64_t, std::string>())
         .def("ibgda_disabled", &MooncakeEpBuffer::ibgda_disabled)
+        .def("is_nvlink_only", &MooncakeEpBuffer::is_nvlink_only)
         .def("use_fast_path", &MooncakeEpBuffer::use_fast_path)
         .def("update_local_qpns", &MooncakeEpBuffer::update_local_qpns)
         .def("is_roce", &MooncakeEpBuffer::is_roce)
@@ -36,6 +37,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("sync_nvlink_ipc_handles",
              &MooncakeEpBuffer::sync_nvlink_ipc_handles)
         .def("dispatch", &MooncakeEpBuffer::dispatch)
+        .def("compact_dispatch", &MooncakeEpBuffer::compact_dispatch)
+        .def("compact_combine", &MooncakeEpBuffer::compact_combine)
         .def("combine", &MooncakeEpBuffer::combine)
         .def("get_next_combine_buffer",
              &MooncakeEpBuffer::get_next_combine_buffer);

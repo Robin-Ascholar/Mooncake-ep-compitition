@@ -1,5 +1,8 @@
 import torch
 import torch.distributed as dist
+import os
+import tempfile
+import time
 from typing import Any, Callable, List, Tuple, Optional, Union
 
 
@@ -70,6 +73,7 @@ class Buffer:
         self.group_size = group.size()
         self.group = group
         self.num_ep_buffer_bytes = num_ep_buffer_bytes
+        self._nvlink_only = os.getenv("MC_EP_TRANSPORT") == "nvlink_only"
         # Get the index of the closest NIC
         self.backend = self.group._get_backend(torch.device("cuda"))
         preferred_hca = pg.get_preferred_hca(
@@ -87,6 +91,17 @@ class Buffer:
     
     def connect(self, is_update: bool = False):
         from mooncake import ep
+
+        if self._nvlink_only:
+            self._sync_nvlink_ipc_handles_file_rendezvous()
+            use_fast_path = bool(self.runtime.use_fast_path())
+            if not use_fast_path:
+                raise RuntimeError(
+                    "MC_EP_TRANSPORT=nvlink_only requires full CUDA P2P/IPC "
+                    "connectivity, but runtime.use_fast_path() is false"
+                )
+            self._use_fallback = False
+            return
 
         if not self._use_fallback:
             (raddr, rkey) = self.runtime.get_mr_info()
@@ -177,6 +192,10 @@ class Buffer:
                 self.runtime.sync_ib(raddrs, rkeys, remote_qpns, remote_lids,
                                      active_ranks_mask)
 
+        if os.getenv("MC_FORCE_TCP") and not os.getenv("MC_EP_ALLOW_TCP_PG_FAST_PATH"):
+            self._use_fallback = True
+            return
+
         try:
             local_handle_ints = self.runtime.get_ipc_handle()
             # pybind11 converts std::vector<int32_t> to a list of integers
@@ -211,8 +230,92 @@ class Buffer:
 
         self._use_fallback = not use_fast_path
 
+    def _sync_nvlink_ipc_handles_file_rendezvous(self) -> None:
+        local_handle_ints = self.runtime.get_ipc_handle()
+        if len(local_handle_ints) == 0:
+            raise RuntimeError("nvlink_only requires a CUDA IPC handle")
+
+        rendezvous_root = os.getenv(
+            "MC_EP_IPC_RENDEZVOUS_DIR",
+            os.path.join(tempfile.gettempdir(), "mooncake_ep_ipc"),
+        )
+        master_port = os.getenv("MASTER_PORT", "default")
+        rendezvous_dir = os.path.join(
+            rendezvous_root, f"port_{master_port}_size_{self.group_size}"
+        )
+        if self.rank == 0:
+            os.makedirs(rendezvous_dir, exist_ok=True)
+            for name in os.listdir(rendezvous_dir):
+                path = os.path.join(rendezvous_dir, name)
+                if name.startswith("rank_") or name.startswith("opened_") or name == "ready":
+                    try:
+                        os.unlink(path)
+                    except FileNotFoundError:
+                        pass
+            ready_tmp = os.path.join(rendezvous_dir, "ready.tmp")
+            with open(ready_tmp, "w") as f:
+                f.write("ready\n")
+            os.replace(ready_tmp, os.path.join(rendezvous_dir, "ready"))
+
+        os.makedirs(rendezvous_dir, exist_ok=True)
+        ready_path = os.path.join(rendezvous_dir, "ready")
+        deadline = time.time() + float(os.getenv("MC_EP_IPC_TIMEOUT_SECS", "60"))
+        while not os.path.exists(ready_path):
+            if time.time() > deadline:
+                raise TimeoutError("Timed out waiting for IPC rendezvous ready file")
+            time.sleep(0.01)
+
+        rank_path = os.path.join(rendezvous_dir, f"rank_{self.rank}.txt")
+        tmp_path = f"{rank_path}.tmp"
+        with open(tmp_path, "w") as f:
+            f.write(" ".join(str(int(x)) for x in local_handle_ints))
+            f.write("\n")
+        os.replace(tmp_path, rank_path)
+
+        expected = [os.path.join(rendezvous_dir, f"rank_{i}.txt")
+                    for i in range(self.group_size)]
+        while any(not os.path.exists(path) for path in expected):
+            if time.time() > deadline:
+                missing = [str(i) for i, path in enumerate(expected)
+                           if not os.path.exists(path)]
+                raise TimeoutError(
+                    f"Timed out waiting for IPC handles from ranks: {','.join(missing)}"
+                )
+            time.sleep(0.01)
+
+        remote_handles: List[List[int]] = []
+        for path in expected:
+            with open(path) as f:
+                content = f.read().strip()
+            remote_handles.append([int(x) for x in content.split()] if content else [])
+
+        active_ranks_mask = [1] * self.group_size
+        self.runtime.sync_nvlink_ipc_handles(remote_handles, active_ranks_mask)
+        opened_path = os.path.join(rendezvous_dir, f"opened_{self.rank}.txt")
+        opened_tmp_path = f"{opened_path}.tmp"
+        with open(opened_tmp_path, "w") as f:
+            f.write("opened\n")
+        os.replace(opened_tmp_path, opened_path)
+
+        opened_expected = [
+            os.path.join(rendezvous_dir, f"opened_{i}.txt")
+            for i in range(self.group_size)
+        ]
+        while any(not os.path.exists(path) for path in opened_expected):
+            if time.time() > deadline:
+                missing = [
+                    str(i) for i, path in enumerate(opened_expected)
+                    if not os.path.exists(path)
+                ]
+                raise TimeoutError(
+                    f"Timed out waiting for IPC open from ranks: {','.join(missing)}"
+                )
+            time.sleep(0.01)
+
 
     def update_ep_member(self):
+        if self._nvlink_only:
+            return
         self.connect(True)
 
     @staticmethod
@@ -250,6 +353,14 @@ class Buffer:
         if self._use_fallback:
             from mooncake.ep import get_active_ranks
 
+            dispatch_result = self._fallback_dispatch(
+                x,
+                topk_idx,
+                num_max_dispatch_tokens_per_rank,
+                num_experts,
+                use_fp8,
+                return_recv_hook,
+            )
             (
                 packed_recv_x,
                 packed_recv_x_scales,
@@ -258,14 +369,7 @@ class Buffer:
                 packed_recv_layout_range,
                 event,
                 hook,
-            ) = self._fallback_dispatch(
-                x,
-                topk_idx,
-                num_max_dispatch_tokens_per_rank,
-                num_experts,
-                use_fp8,
-                return_recv_hook,
-            )
+            ) = dispatch_result
             backend_active_ranks = get_active_ranks(self.backend).to(
                 device=active_ranks.device, dtype=active_ranks.dtype
             )
@@ -315,6 +419,75 @@ class Buffer:
             hook,
         )
 
+    def compact_dispatch(
+        self,
+        x: torch.Tensor,
+        topk_idx: torch.Tensor,
+        active_ranks: torch.Tensor,
+        num_max_dispatch_tokens_per_rank: int,
+        num_experts: int,
+        async_finish: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple, EventOverlap]:
+        if self._use_fallback or not self._nvlink_only:
+            raise RuntimeError("compact_dispatch requires MC_EP_TRANSPORT=nvlink_only fast path")
+        (
+            recv_x,
+            src_rank,
+            src_token,
+            expert,
+            recv_count,
+            src_count,
+            dispatch_buffer_idx,
+            dispatch_done_seq,
+            event,
+        ) = self.runtime.compact_dispatch(
+            x,
+            topk_idx,
+            active_ranks,
+            num_max_dispatch_tokens_per_rank,
+            num_experts,
+            async_finish,
+        )
+        tensors_to_record = (x, topk_idx, recv_x, src_rank, src_token, expert, recv_count, src_count)
+        return (
+            recv_x,
+            src_rank,
+            src_token,
+            expert,
+            recv_count,
+            src_count,
+            (dispatch_buffer_idx, dispatch_done_seq, num_max_dispatch_tokens_per_rank, x.size(1), num_experts),
+            EventOverlap(event, tensors_to_record if async_finish else None),
+        )
+
+    def compact_combine(
+        self,
+        topk_idx: torch.Tensor,
+        topk_weights: torch.Tensor,
+        active_ranks: torch.Tensor,
+        handle: tuple,
+        async_finish: bool = False,
+        out: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, EventOverlap]:
+        if self._use_fallback or not self._nvlink_only:
+            raise RuntimeError("compact_combine requires MC_EP_TRANSPORT=nvlink_only fast path")
+        dispatch_buffer_idx, dispatch_done_seq, num_max_dispatch_tokens_per_rank, hidden, num_experts = handle
+        if out is None:
+            out = torch.empty((topk_idx.size(0), hidden), dtype=torch.bfloat16, device=topk_idx.device)
+        combined_x, event = self.runtime.compact_combine(
+            topk_idx,
+            topk_weights,
+            active_ranks,
+            num_max_dispatch_tokens_per_rank,
+            num_experts,
+            dispatch_buffer_idx,
+            dispatch_done_seq,
+            async_finish,
+            out,
+        )
+        tensors_to_record = (topk_idx, topk_weights, active_ranks, combined_x)
+        return combined_x, EventOverlap(event, tensors_to_record if async_finish else None)
+
     # noinspection PyTypeChecker
     def combine(
         self,
@@ -329,6 +502,8 @@ class Buffer:
         return_recv_hook: bool = False,
         out: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, EventOverlap, Callable]:
+        if len(handle) != 5:
+            raise ValueError(f"Unexpected EP handle length: {len(handle)}")
         (
             src_info,
             layout_range,
@@ -387,6 +562,8 @@ class Buffer:
         )
 
     def get_next_combine_buffer(self, handle: object):
+        if len(handle) != 5:
+            raise ValueError(f"Unexpected EP handle length: {len(handle)}")
         (
             src_info,
             layout_range,

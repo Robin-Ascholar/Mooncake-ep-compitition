@@ -4,9 +4,230 @@
 
 namespace mooncake {
 
+#if CUDA_VERSION >= 12030
+#define MOONCAKE_EP_HAS_FABRIC_MEM 1
+#else
+#define MOONCAKE_EP_HAS_FABRIC_MEM 0
+#endif
+
+namespace {
+
+static inline size_t align_up_size(size_t value, size_t alignment) {
+    return (value + alignment - 1) / alignment * alignment;
+}
+
+static inline bool use_direct_dispatch_env() {
+    const char* value = std::getenv("MC_EP_DIRECT_DISPATCH");
+    return value != nullptr && std::strcmp(value, "0") != 0;
+}
+
+static inline bool use_compact_combine_token_env() {
+    const char* value = std::getenv("MC_EP_COMPACT_COMBINE_TOKEN");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+static constexpr size_t kDirectMetadataAlignBytes = 128;
+static constexpr size_t kDirectMessageHeaderBytes = 16;
+
+static inline size_t direct_legacy_metadata_bytes_for_ranks(int num_ranks) {
+    return align_up_size(kDirectMetadataAlignBytes +
+                             NUM_MAX_NVL_PEERS * sizeof(int) +
+                             static_cast<size_t>(num_ranks) *
+                                 NUM_MAX_LOCAL_EXPERTS * sizeof(int64_t),
+                         kDirectMetadataAlignBytes);
+}
+
+static inline size_t direct_message_bytes_for_hidden(int hidden) {
+    return align_up_size(static_cast<size_t>(hidden) * sizeof(nv_bfloat16) +
+                             kDirectMessageHeaderBytes,
+                         NUM_BUFFER_ALIGNMENT_BYTES);
+}
+
+static inline size_t direct_legacy_total_bytes(int num_ranks, int num_max_tokens,
+                                               int num_topk, int hidden) {
+    const size_t max_messages_per_dst =
+        static_cast<size_t>(num_max_tokens) * num_topk;
+    const size_t per_buffer_bytes =
+        direct_legacy_metadata_bytes_for_ranks(num_ranks) +
+        static_cast<size_t>(num_ranks) * max_messages_per_dst *
+            direct_message_bytes_for_hidden(hidden);
+    return 2 * align_up_size(per_buffer_bytes, NUM_BUFFER_ALIGNMENT_BYTES);
+}
+
+static inline size_t direct_meta_bytes_for_ranks(int num_ranks,
+                                                 int num_local_experts,
+                                                 int num_max_tokens) {
+    return align_up_size(kDirectMetadataAlignBytes +
+                             static_cast<size_t>(num_ranks) *
+                                 num_local_experts * sizeof(int) * 2 +
+                             static_cast<size_t>(num_local_experts) *
+                                 sizeof(int) +
+                             static_cast<size_t>(num_local_experts) *
+                                 num_ranks * sizeof(int64_t) +
+                             static_cast<size_t>(num_local_experts) *
+                                 num_ranks * num_max_tokens * sizeof(int),
+                         kDirectMetadataAlignBytes);
+}
+
+static inline size_t direct_output_bytes_for_shape(int num_ranks,
+                                                   int num_local_experts,
+                                                   int num_max_tokens,
+                                                   int hidden) {
+    return align_up_size(static_cast<size_t>(num_local_experts) * num_ranks *
+                             num_max_tokens * hidden * sizeof(nv_bfloat16),
+                         NUM_BUFFER_ALIGNMENT_BYTES);
+}
+
+static inline size_t direct_slot_bytes(int num_ranks, int num_local_experts,
+                                       int num_max_tokens, int hidden) {
+    return direct_meta_bytes_for_ranks(num_ranks, num_local_experts,
+                                       num_max_tokens) +
+           direct_output_bytes_for_shape(num_ranks, num_local_experts,
+                                         num_max_tokens, hidden);
+}
+
+static inline char* direct_slot_base(void* buffer, int buffer_idx,
+                                     int num_ranks, int num_local_experts,
+                                     int num_max_tokens, int num_topk,
+                                     int hidden) {
+    const size_t direct_region_base =
+        direct_legacy_total_bytes(num_ranks, num_max_tokens, num_topk, hidden);
+    const size_t slot_bytes =
+        align_up_size(direct_slot_bytes(num_ranks, num_local_experts,
+                                        num_max_tokens, hidden),
+                      NUM_BUFFER_ALIGNMENT_BYTES);
+    return reinterpret_cast<char*>(buffer) + direct_region_base +
+           static_cast<size_t>(buffer_idx) * slot_bytes;
+}
+
+static inline int* direct_counts_matrix_ptr(char* base) {
+    return reinterpret_cast<int*>(base + kDirectMetadataAlignBytes);
+}
+
+static inline int* direct_write_offsets_ptr(char* base, int num_ranks,
+                                            int num_local_experts) {
+    return direct_counts_matrix_ptr(base) +
+           static_cast<size_t>(num_ranks) * num_local_experts;
+}
+
+static inline int* direct_recv_count_ptr(char* base, int num_ranks,
+                                         int num_local_experts) {
+    return direct_write_offsets_ptr(base, num_ranks, num_local_experts) +
+           static_cast<size_t>(num_ranks) * num_local_experts;
+}
+
+static inline int64_t* direct_layout_range_ptr(char* base, int num_ranks,
+                                               int num_local_experts) {
+    return reinterpret_cast<int64_t*>(
+        direct_recv_count_ptr(base, num_ranks, num_local_experts) +
+        num_local_experts);
+}
+
+static inline int* direct_src_info_ptr(char* base, int num_ranks,
+                                       int num_local_experts) {
+    return reinterpret_cast<int*>(
+        direct_layout_range_ptr(base, num_ranks, num_local_experts) +
+        static_cast<size_t>(num_local_experts) * num_ranks);
+}
+
+static inline nv_bfloat16* direct_recv_x_ptr(char* base, int num_ranks,
+                                             int num_local_experts,
+                                             int num_max_tokens) {
+    return reinterpret_cast<nv_bfloat16*>(
+        base + direct_meta_bytes_for_ranks(num_ranks, num_local_experts,
+                                           num_max_tokens));
+}
+
+static inline size_t compact_meta_bytes_for_ranks(int num_ranks,
+                                                  int max_recv_selections) {
+    const int max_local_selections = max_recv_selections / num_ranks;
+    return align_up_size(kDirectMetadataAlignBytes +
+                             (1 + num_ranks * 2) * sizeof(int) +
+                             static_cast<size_t>(max_local_selections) *
+                                 sizeof(int) * 2 +
+                             static_cast<size_t>(max_recv_selections) *
+                                 sizeof(int) * 3,
+                         kDirectMetadataAlignBytes);
+}
+
+static inline size_t compact_output_bytes_for_shape(int max_recv_selections,
+                                                    int hidden) {
+    return align_up_size(static_cast<size_t>(max_recv_selections) * hidden *
+                             sizeof(nv_bfloat16),
+                         NUM_BUFFER_ALIGNMENT_BYTES);
+}
+
+static inline size_t compact_slot_bytes(int num_ranks,
+                                        int max_recv_selections, int hidden) {
+    return compact_meta_bytes_for_ranks(num_ranks, max_recv_selections) +
+           compact_output_bytes_for_shape(max_recv_selections, hidden);
+}
+
+static inline char* compact_slot_base(void* buffer, int buffer_idx,
+                                      int num_ranks, int num_max_tokens,
+                                      int num_topk, int hidden) {
+    const int max_recv_selections = num_ranks * num_max_tokens * num_topk;
+    const size_t slot_bytes =
+        align_up_size(compact_slot_bytes(num_ranks, max_recv_selections,
+                                         hidden),
+                      NUM_BUFFER_ALIGNMENT_BYTES);
+    return reinterpret_cast<char*>(buffer) +
+           static_cast<size_t>(buffer_idx) * slot_bytes;
+}
+
+static inline int* compact_recv_count_ptr(char* base) {
+    return reinterpret_cast<int*>(base + kDirectMetadataAlignBytes);
+}
+
+static inline int* compact_done_ptr(char* base) {
+    return compact_recv_count_ptr(base) + 1;
+}
+
+static inline int* compact_src_count_ptr(char* base, int num_ranks) {
+    return compact_done_ptr(base) + num_ranks;
+}
+
+static inline int* compact_route_rank_ptr(char* base, int num_ranks) {
+    return compact_src_count_ptr(base, num_ranks) + num_ranks;
+}
+
+static inline int* compact_route_row_ptr(char* base, int num_ranks,
+                                         int max_recv_selections) {
+    const int max_local_selections = max_recv_selections / num_ranks;
+    return compact_route_rank_ptr(base, num_ranks) + max_local_selections;
+}
+
+static inline int* compact_src_rank_ptr(char* base, int num_ranks,
+                                        int max_recv_selections) {
+    const int max_local_selections = max_recv_selections / num_ranks;
+    return compact_route_row_ptr(base, num_ranks, max_recv_selections) +
+           max_local_selections;
+}
+
+static inline int* compact_src_token_ptr(char* base, int num_ranks,
+                                         int max_recv_selections) {
+    return compact_src_rank_ptr(base, num_ranks, max_recv_selections) +
+           max_recv_selections;
+}
+
+static inline int* compact_expert_ptr(char* base, int num_ranks,
+                                      int max_recv_selections) {
+    return compact_src_token_ptr(base, num_ranks, max_recv_selections) +
+           max_recv_selections;
+}
+
+static inline nv_bfloat16* compact_recv_x_ptr(char* base, int num_ranks,
+                                              int max_recv_selections) {
+    return reinterpret_cast<nv_bfloat16*>(
+        base + compact_meta_bytes_for_ranks(num_ranks, max_recv_selections));
+}
+
+}  // namespace
+
 // Check if all GPUs support fabric memory handles (MNNVL).
 // Mirrors the check in nvlink_transport.cpp.
 static bool supportFabricMem() {
+#if MOONCAKE_EP_HAS_FABRIC_MEM
     const char* nvlink_ipc = getenv("MC_USE_NVLINK_IPC");
 
     bool fabric_enabled = nvlink_ipc && strcmp(nvlink_ipc, "0") == 0;
@@ -23,6 +244,9 @@ static bool supportFabricMem() {
         if (!supported) return false;
     }
     return true;
+#else
+    return false;
+#endif
 }
 
 // Check if IPv6 address is an IPv4-mapped address (::ffff:x.x.x.x)
@@ -63,6 +287,9 @@ MooncakeEpBuffer::MooncakeEpBuffer(int rank, int num_ranks,
       device_name(std::move(device_name)),
       comm_stream(at::cuda::getStreamFromPool(true)) {
     USE_QP_COUNT = MAX_QP_COUNT / num_ranks * num_ranks;
+    const char* transport = getenv("MC_EP_TRANSPORT");
+    nvlink_only_ =
+        transport != nullptr && std::strcmp(transport, "nvlink_only") == 0;
     // Get ranks
     CUDA_CHECK(cudaGetDevice(&device_id));
     CUDA_CHECK(cudaDeviceGetAttribute(&clock_rate_khz, cudaDevAttrClockRate,
@@ -71,8 +298,9 @@ MooncakeEpBuffer::MooncakeEpBuffer(int rank, int num_ranks,
     // Allocate gdr_buffer. On MNNVL clusters, use cuMemCreate with a fabric
     // handle so the buffer is accessible cross-node via NVLink fabric.
     // On IB clusters or single-node setups, fall back to cudaMalloc.
-    use_fabric_mem_ = supportFabricMem();
+    use_fabric_mem_ = !nvlink_only_ && supportFabricMem();
     if (use_fabric_mem_) {
+#if MOONCAKE_EP_HAS_FABRIC_MEM
         CUdevice cu_dev;
         CUresult res = cuDeviceGet(&cu_dev, device_id);
         if (res != CUDA_SUCCESS) {
@@ -149,13 +377,19 @@ MooncakeEpBuffer::MooncakeEpBuffer(int rank, int num_ranks,
         gdr_buffer = reinterpret_cast<void*>(dptr);
         LOG(INFO) << "[EP] Allocated " << fabric_alloc_size_
                   << " bytes with fabric handle on GPU " << device_id;
+#else
+        throw std::runtime_error(
+            "fabric memory requested but CUDA headers do not support it");
+#endif
     } else {
         CUDA_CHECK(cudaMalloc(&gdr_buffer, num_ep_buffer_bytes));
     }
-    CUDA_CHECK(cudaMalloc(&raddrs, num_ranks * sizeof(uint64_t)));
-    CUDA_CHECK(cudaMalloc(&rkeys, num_ranks * sizeof(uint32_t)));
-    CUDA_CHECK(
-        cudaMalloc(&qp_devctxs, USE_QP_COUNT * sizeof(mlx5gda_qp_devctx)));
+    if (!nvlink_only_) {
+        CUDA_CHECK(cudaMalloc(&raddrs, num_ranks * sizeof(uint64_t)));
+        CUDA_CHECK(cudaMalloc(&rkeys, num_ranks * sizeof(uint32_t)));
+        CUDA_CHECK(
+            cudaMalloc(&qp_devctxs, USE_QP_COUNT * sizeof(mlx5gda_qp_devctx)));
+    }
 
     // Allocate NVLink P2P arrays
     CUDA_CHECK(cudaMalloc(&nvlink_available, num_ranks * sizeof(int32_t)));
@@ -167,8 +401,11 @@ MooncakeEpBuffer::MooncakeEpBuffer(int rank, int num_ranks,
     }
     CUDA_CHECK(cudaMemset(ipc_peer_ptrs, 0, num_ranks * sizeof(void*)));
 
-    int ret = init_ibgda();
-    if (ret != 0) {
+    if (nvlink_only_) {
+        ibgda_disabled_ = true;
+        LOG(INFO) << "[EP] Using NVLink-only transport on rank " << rank
+                  << ", skipping IBGDA initialization";
+    } else if (int ret = init_ibgda(); ret != 0) {
         ibgda_disabled_ = true;
     }
 
@@ -186,9 +423,9 @@ MooncakeEpBuffer::~MooncakeEpBuffer() noexcept(false) {
     } else {
         cudaFree(gdr_buffer);
     }
-    cudaFree(raddrs);
-    cudaFree(rkeys);
-    cudaFree(qp_devctxs);
+    if (raddrs) cudaFree(raddrs);
+    if (rkeys) cudaFree(rkeys);
+    if (qp_devctxs) cudaFree(qp_devctxs);
     if (nvlink_available) cudaFree(nvlink_available);
     if (ipc_peer_ptrs) cudaFree(ipc_peer_ptrs);
     if (ipc_peer_ptrs_host) {
@@ -229,6 +466,99 @@ MooncakeEpBuffer::dispatch(const torch::Tensor& x,
     auto num_scales = hidden / 128,
          num_topk = static_cast<int>(topk_idx.size(1));
     int num_local_experts = num_experts / num_ranks;
+
+    if (nvlink_only_) {
+        EP_HOST_ASSERT(!use_fp8 &&
+                       "nvlink_only dispatch phase 2 supports BF16 only");
+        EP_HOST_ASSERT(!return_recv_hook &&
+                       "nvlink_only dispatch hook mode is not implemented");
+
+        auto compute_stream = at::cuda::getCurrentCUDAStream();
+        auto launch_stream = comm_stream;
+        stream_wait(launch_stream, compute_stream);
+
+        const int dispatch_buffer_idx = buffer_idx;
+        buffer_idx ^= 1;
+        const int ready_seq = nvlink_dispatch_seq_++;
+        torch::Tensor packed_recv_x;
+        torch::Tensor packed_recv_src_info;
+        torch::Tensor packed_recv_layout_range;
+        torch::Tensor packed_recv_count;
+        if (use_direct_dispatch_env()) {
+            char* direct_base = direct_slot_base(
+                gdr_buffer, dispatch_buffer_idx, num_ranks, num_local_experts,
+                num_max_dispatch_tokens_per_rank, num_topk, hidden);
+            packed_recv_x = torch::from_blob(
+                direct_recv_x_ptr(direct_base, num_ranks, num_local_experts,
+                                  num_max_dispatch_tokens_per_rank),
+                {num_local_experts,
+                 num_ranks * num_max_dispatch_tokens_per_rank, hidden},
+                x.options().dtype(torch::kBFloat16));
+            packed_recv_src_info = torch::from_blob(
+                direct_src_info_ptr(direct_base, num_ranks, num_local_experts),
+                {num_local_experts,
+                 num_ranks * num_max_dispatch_tokens_per_rank},
+                torch::dtype(torch::kInt32).device(torch::kCUDA));
+            packed_recv_layout_range = torch::from_blob(
+                direct_layout_range_ptr(direct_base, num_ranks,
+                                        num_local_experts),
+                {num_local_experts, num_ranks},
+                torch::dtype(torch::kInt64).device(torch::kCUDA));
+            packed_recv_count = torch::from_blob(
+                direct_recv_count_ptr(direct_base, num_ranks,
+                                      num_local_experts),
+                {num_local_experts},
+                torch::dtype(torch::kInt32).device(torch::kCUDA));
+
+            mooncake::nvlink_only_dispatch_direct_bf16(
+                active_ranks.data_ptr<int32_t>(), gdr_buffer, ipc_peer_ptrs,
+                x.data_ptr(), topk_idx.data_ptr<int64_t>(), num_tokens, hidden,
+                num_max_dispatch_tokens_per_rank, num_topk, num_experts, rank,
+                num_ranks, launch_stream.stream(), dispatch_buffer_idx,
+                ready_seq * 4, static_cast<size_t>(num_ep_buffer_bytes));
+        } else {
+            packed_recv_x = torch::empty(
+                {num_local_experts,
+                 num_ranks * num_max_dispatch_tokens_per_rank, hidden},
+                x.options().dtype(torch::kBFloat16));
+            packed_recv_src_info = torch::empty(
+                {num_local_experts,
+                 num_ranks * num_max_dispatch_tokens_per_rank},
+                torch::dtype(torch::kInt32).device(torch::kCUDA));
+            packed_recv_layout_range =
+                torch::empty({num_local_experts, num_ranks},
+                             torch::dtype(torch::kInt64).device(torch::kCUDA));
+            packed_recv_count = torch::empty(
+                {num_local_experts},
+                torch::dtype(torch::kInt32).device(torch::kCUDA));
+
+            mooncake::nvlink_only_dispatch_bf16(
+                packed_recv_x.data_ptr(), packed_recv_src_info.data_ptr<int>(),
+                packed_recv_layout_range.data_ptr<int64_t>(),
+                packed_recv_count.data_ptr<int>(),
+                active_ranks.data_ptr<int32_t>(), gdr_buffer, ipc_peer_ptrs,
+                x.data_ptr(), topk_idx.data_ptr<int64_t>(), num_tokens, hidden,
+                num_max_dispatch_tokens_per_rank, num_topk, num_experts, rank,
+                num_ranks, workspace, launch_stream.stream(),
+                dispatch_buffer_idx, ready_seq,
+                static_cast<size_t>(num_ep_buffer_bytes));
+        }
+
+        std::optional<EventHandle> event;
+        if (async) {
+            event = EventHandle(launch_stream);
+        } else {
+            stream_wait(compute_stream, launch_stream);
+        }
+
+        return {packed_recv_x,
+                std::nullopt,
+                packed_recv_count,
+                packed_recv_src_info,
+                packed_recv_layout_range,
+                event,
+                std::nullopt};
+    }
 
     // Buffer control
     BufferPair layout(gdr_buffer, num_max_dispatch_tokens_per_rank, hidden,
@@ -323,6 +653,153 @@ MooncakeEpBuffer::dispatch(const torch::Tensor& x,
             recv_hook};
 }
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor,
+           torch::Tensor, torch::Tensor, int, int, std::optional<EventHandle>>
+MooncakeEpBuffer::compact_dispatch(const torch::Tensor& x,
+                                   const torch::Tensor& topk_idx,
+                                   torch::Tensor& active_ranks,
+                                   int num_max_dispatch_tokens_per_rank,
+                                   int num_experts, bool async) {
+    EP_HOST_ASSERT(nvlink_only_ &&
+                   "compact_dispatch is only implemented for nvlink_only");
+    EP_HOST_ASSERT(x.dim() == 2 and x.is_contiguous() and
+                   x.scalar_type() == torch::kBFloat16);
+    EP_HOST_ASSERT(x.size(1) % sizeof(int4) == 0 and x.size(1) % 128 == 0);
+    EP_HOST_ASSERT(topk_idx.dim() == 2 and topk_idx.is_contiguous());
+    EP_HOST_ASSERT(x.size(0) == topk_idx.size(0) and
+                   x.size(0) <= num_max_dispatch_tokens_per_rank);
+    EP_HOST_ASSERT(topk_idx.scalar_type() == torch::kInt64);
+    EP_HOST_ASSERT(num_experts % num_ranks == 0);
+
+    auto num_tokens = static_cast<int>(x.size(0));
+    auto hidden = static_cast<int>(x.size(1));
+    auto num_topk = static_cast<int>(topk_idx.size(1));
+    const int max_recv_selections =
+        num_ranks * num_max_dispatch_tokens_per_rank * num_topk;
+
+    auto compute_stream = at::cuda::getCurrentCUDAStream();
+    auto launch_stream = comm_stream;
+    stream_wait(launch_stream, compute_stream);
+
+    const int dispatch_buffer_idx = buffer_idx;
+    buffer_idx ^= 1;
+    const int ready_seq = nvlink_dispatch_seq_++ * 2;
+    const int done_seq = ready_seq + 1;
+
+    char* compact_base =
+        compact_slot_base(gdr_buffer, dispatch_buffer_idx, num_ranks,
+                          num_max_dispatch_tokens_per_rank, num_topk, hidden);
+    auto compact_recv_x = torch::from_blob(
+        compact_recv_x_ptr(compact_base, num_ranks, max_recv_selections),
+        {max_recv_selections, hidden}, x.options().dtype(torch::kBFloat16));
+    auto compact_src_rank = torch::from_blob(
+        compact_src_rank_ptr(compact_base, num_ranks, max_recv_selections),
+        {max_recv_selections},
+        torch::dtype(torch::kInt32).device(torch::kCUDA));
+    auto compact_src_token = torch::from_blob(
+        compact_src_token_ptr(compact_base, num_ranks, max_recv_selections),
+        {max_recv_selections}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+    auto compact_expert = torch::from_blob(
+        compact_expert_ptr(compact_base, num_ranks, max_recv_selections),
+        {max_recv_selections}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+    auto compact_recv_count = torch::from_blob(
+        compact_recv_count_ptr(compact_base), {1},
+        torch::dtype(torch::kInt32).device(torch::kCUDA));
+    auto compact_src_count = torch::from_blob(
+        compact_src_count_ptr(compact_base, num_ranks), {num_ranks},
+        torch::dtype(torch::kInt32).device(torch::kCUDA));
+
+    mooncake::nvlink_only_compact_dispatch_bf16(
+        compact_recv_x.data_ptr(), compact_src_rank.data_ptr<int>(),
+        compact_src_token.data_ptr<int>(), compact_expert.data_ptr<int>(),
+        compact_recv_count.data_ptr<int>(), active_ranks.data_ptr<int32_t>(),
+        gdr_buffer, ipc_peer_ptrs, x.data_ptr(), topk_idx.data_ptr<int64_t>(),
+        num_tokens, hidden, num_max_dispatch_tokens_per_rank, num_topk,
+        num_experts, rank, num_ranks, launch_stream.stream(),
+        dispatch_buffer_idx, ready_seq,
+        static_cast<size_t>(num_ep_buffer_bytes));
+
+    std::optional<EventHandle> event;
+    if (async) {
+        event = EventHandle(launch_stream);
+    } else {
+        stream_wait(compute_stream, launch_stream);
+    }
+
+    return {compact_recv_x,      compact_src_rank, compact_src_token,
+            compact_expert,      compact_recv_count, compact_src_count,
+            dispatch_buffer_idx, done_seq,          event};
+}
+
+std::tuple<torch::Tensor, std::optional<EventHandle>>
+MooncakeEpBuffer::compact_combine(const torch::Tensor& topk_idx,
+                                  const torch::Tensor& topk_weights,
+                                  torch::Tensor& active_ranks,
+                                  int num_max_dispatch_tokens_per_rank,
+                                  int num_experts, int dispatch_buffer_idx,
+                                  int dispatch_done_seq, bool async,
+                                  const std::optional<torch::Tensor>& out) {
+    (void)active_ranks;
+    EP_HOST_ASSERT(nvlink_only_ &&
+                   "compact_combine is only implemented for nvlink_only");
+    EP_HOST_ASSERT(topk_idx.dim() == 2 and topk_idx.is_contiguous());
+    EP_HOST_ASSERT(topk_idx.scalar_type() == torch::kInt64);
+    EP_HOST_ASSERT(topk_weights.dim() == 2 and topk_weights.is_contiguous());
+    EP_HOST_ASSERT(topk_weights.scalar_type() == torch::kFloat32);
+    EP_HOST_ASSERT(topk_idx.size(0) == topk_weights.size(0) and
+                   topk_idx.size(1) == topk_weights.size(1));
+    EP_HOST_ASSERT(topk_idx.size(0) <= num_max_dispatch_tokens_per_rank);
+    EP_HOST_ASSERT(num_experts % num_ranks == 0);
+    EP_HOST_ASSERT(dispatch_buffer_idx == 0 || dispatch_buffer_idx == 1);
+
+    auto num_combined_tokens = static_cast<int>(topk_idx.size(0));
+    auto num_topk = static_cast<int>(topk_idx.size(1));
+
+    torch::Tensor combined_x;
+    int hidden = 0;
+    if (out.has_value()) {
+        EP_HOST_ASSERT(out->dim() == 2 and out->is_contiguous());
+        EP_HOST_ASSERT(out->scalar_type() == torch::kBFloat16);
+        EP_HOST_ASSERT(out->size(0) == num_combined_tokens);
+        hidden = static_cast<int>(out->size(1));
+        combined_x = out.value();
+    } else {
+        EP_HOST_ASSERT(false &&
+                       "compact_combine requires an output tensor in this "
+                       "prototype so hidden is explicit");
+    }
+    EP_HOST_ASSERT(hidden % sizeof(int4) == 0 and hidden % 128 == 0);
+
+    auto compute_stream = at::cuda::getCurrentCUDAStream();
+    auto launch_stream = comm_stream;
+    stream_wait(launch_stream, compute_stream);
+
+    torch::Tensor combined_accum;
+    float* combined_accum_ptr = nullptr;
+    if (!use_compact_combine_token_env()) {
+        combined_accum = torch::empty(
+            {num_combined_tokens, hidden},
+            torch::dtype(torch::kFloat32).device(torch::kCUDA));
+        combined_accum_ptr = combined_accum.data_ptr<float>();
+    }
+
+    mooncake::nvlink_only_compact_combine_bf16(
+        combined_x.data_ptr(), combined_accum_ptr, gdr_buffer,
+        ipc_peer_ptrs, topk_idx.data_ptr<int64_t>(),
+        topk_weights.data_ptr<float>(), num_combined_tokens, hidden,
+        num_max_dispatch_tokens_per_rank, num_topk, num_experts, rank,
+        num_ranks, launch_stream.stream(), dispatch_buffer_idx,
+        dispatch_done_seq);
+
+    std::optional<EventHandle> event;
+    if (async) {
+        event = EventHandle(launch_stream);
+    } else {
+        stream_wait(compute_stream, launch_stream);
+    }
+    return {combined_x, event};
+}
+
 std::tuple<torch::Tensor, std::optional<EventHandle>,
            std::optional<std::function<void()>>>
 MooncakeEpBuffer::combine(const torch::Tensor& x, const torch::Tensor& topk_idx,
@@ -358,6 +835,53 @@ MooncakeEpBuffer::combine(const torch::Tensor& x, const torch::Tensor& topk_idx,
     auto num_local_experts = num_experts / num_ranks,
          num_topk = static_cast<int>(topk_weights.size(1));
     auto num_combined_tokens = static_cast<int>(topk_weights.size(0));
+
+    if (nvlink_only_) {
+        EP_HOST_ASSERT(x.scalar_type() == torch::kBFloat16 &&
+                       "nvlink_only combine phase 2 supports BF16 only");
+        EP_HOST_ASSERT(!return_recv_hook &&
+                       "nvlink_only combine hook mode is not implemented");
+
+        auto compute_stream = at::cuda::getCurrentCUDAStream();
+        auto launch_stream = comm_stream;
+        stream_wait(launch_stream, compute_stream);
+
+        torch::Tensor combined_x;
+        if (out.has_value()) {
+            EP_HOST_ASSERT(out->dim() == 2 and out->is_contiguous());
+            EP_HOST_ASSERT(out->size(0) == num_combined_tokens and
+                           out->size(1) == hidden);
+            EP_HOST_ASSERT(out->scalar_type() == x.scalar_type());
+            combined_x = out.value();
+        } else {
+            combined_x = torch::empty({num_combined_tokens, hidden}, x.options());
+        }
+        auto combined_accum = torch::empty(
+            {num_combined_tokens, hidden},
+            torch::dtype(torch::kFloat32).device(torch::kCUDA));
+
+        const int combine_buffer_idx = buffer_idx;
+        buffer_idx ^= 1;
+        const int ready_seq = nvlink_combine_seq_++;
+        mooncake::nvlink_only_combine_bf16(
+            combined_x.data_ptr(), combined_accum.data_ptr<float>(),
+            gdr_buffer, ipc_peer_ptrs, x.data_ptr(),
+            topk_idx.data_ptr<int64_t>(), topk_weights.data_ptr<float>(),
+            src_info.data_ptr<int>(), layout_range.data_ptr<int64_t>(),
+            num_combined_tokens, hidden, num_max_dispatch_tokens_per_rank,
+            num_topk, num_experts, rank, num_ranks, workspace,
+            launch_stream.stream(), combine_buffer_idx, ready_seq,
+            static_cast<size_t>(num_ep_buffer_bytes));
+
+        std::optional<EventHandle> event;
+        if (async) {
+            event = EventHandle(launch_stream);
+        } else {
+            stream_wait(compute_stream, launch_stream);
+        }
+
+        return {combined_x, event, std::nullopt};
+    }
 
     // Buffer control
     BufferPair layout(gdr_buffer, num_max_dispatch_tokens_per_rank, hidden,
@@ -462,8 +986,10 @@ int MooncakeEpBuffer::init_ibgda() {
         }
     }
     if (nic_id == -1) {
-        throw std::runtime_error("Device matching name '" + device_name +
-                                 "' not found.");
+        LOG(WARNING) << "[EP] Device matching name '" << device_name
+                     << "' not found; disabling IBGDA";
+        if (dev_list) ibv_free_device_list(dev_list);
+        return -1;
     }
     LOG(INFO) << "[EP] GPU " << device_id << " uses NIC " << nic_id
               << " out of " << num_devices << " NIC(s)";
@@ -749,49 +1275,41 @@ void MooncakeEpBuffer::sync_nvlink_ipc_handles(
             cudaError_t err = cudaDeviceCanAccessPeer(&can_access_peer,
                                                       device_id, dst_device);
             if (err == cudaSuccess && can_access_peer) {
-                cudaError_t peer_err =
-                    cudaDeviceEnablePeerAccess(dst_device, 0);
-                if (peer_err == cudaSuccess ||
-                    peer_err == cudaErrorPeerAccessAlreadyEnabled) {
-                    if (peer_err == cudaErrorPeerAccessAlreadyEnabled) {
-                        cudaGetLastError();
-                    }
-                    nvlink_array[dst_rank] = 1;
+                nvlink_array[dst_rank] = 1;
 
-                    if (dst_rank >= static_cast<int>(remote_handles.size())) {
-                        LOG(WARNING)
-                            << "[EP] Rank " << rank
-                            << " missing IPC handle for rank " << dst_rank;
-                        continue;
-                    }
+                if (dst_rank >= static_cast<int>(remote_handles.size())) {
+                    LOG(WARNING)
+                        << "[EP] Rank " << rank
+                        << " missing IPC handle for rank " << dst_rank;
+                    continue;
+                }
 
-                    const size_t handle_size = sizeof(cudaIpcMemHandle_t);
-                    const size_t num_int32s =
-                        (handle_size + sizeof(int32_t) - 1) / sizeof(int32_t);
-                    const auto& handle_ints = remote_handles[dst_rank];
-                    if (handle_ints.size() < num_int32s) {
-                        LOG(WARNING)
-                            << "[EP] Rank " << rank
-                            << " invalid IPC handle size for rank " << dst_rank;
-                        continue;
-                    }
+                const size_t handle_size = sizeof(cudaIpcMemHandle_t);
+                const size_t num_int32s =
+                    (handle_size + sizeof(int32_t) - 1) / sizeof(int32_t);
+                const auto& handle_ints = remote_handles[dst_rank];
+                if (handle_ints.size() < num_int32s) {
+                    LOG(WARNING)
+                        << "[EP] Rank " << rank
+                        << " invalid IPC handle size for rank " << dst_rank;
+                    continue;
+                }
 
-                    cudaIpcMemHandle_t remote_handle;
-                    memcpy(&remote_handle, handle_ints.data(), handle_size);
+                cudaIpcMemHandle_t remote_handle;
+                memcpy(&remote_handle, handle_ints.data(), handle_size);
 
-                    void* peer_ptr = nullptr;
-                    cudaError_t ipc_err =
-                        cudaIpcOpenMemHandle(&peer_ptr, remote_handle,
-                                             cudaIpcMemLazyEnablePeerAccess);
-                    if (ipc_err != cudaSuccess) {
-                        LOG(WARNING)
-                            << "[EP] Rank " << rank
-                            << " failed to open IPC handle for rank "
-                            << dst_rank << ": " << cudaGetErrorString(ipc_err);
-                        nvlink_array[dst_rank] = 0;
-                    } else {
-                        ipc_peer_ptrs_host[dst_rank] = peer_ptr;
-                    }
+                void* peer_ptr = nullptr;
+                cudaError_t ipc_err =
+                    cudaIpcOpenMemHandle(&peer_ptr, remote_handle,
+                                         cudaIpcMemLazyEnablePeerAccess);
+                if (ipc_err != cudaSuccess) {
+                    LOG(WARNING)
+                        << "[EP] Rank " << rank
+                        << " failed to open IPC handle for rank "
+                        << dst_rank << ": " << cudaGetErrorString(ipc_err);
+                    nvlink_array[dst_rank] = 0;
+                } else {
+                    ipc_peer_ptrs_host[dst_rank] = peer_ptr;
                 }
             }
         }
