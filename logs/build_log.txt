@@ -1,0 +1,28 @@
+[1/2] Building Mooncake EP Python extension(s)
+-- Found Python3: /usr/local/bin/python3.10 (found version "3.10.16") found components: Interpreter 
+-- [EP] Building with currently-installed PyTorch
+running build_ext
+/usr/local/lib/python3.10/site-packages/torch/utils/cpp_extension.py:424: UserWarning: There are no g++ version bounds defined for CUDA version 12.1
+  warnings.warn(f'There are no {compiler_name} version bounds defined for CUDA version {cuda_str_version}')
+building 'mooncake.ep_2_4_0' extension
+Emitting ninja build file /output/Mooncake/mooncake-ep/build/temp.linux-x86_64-cpython-310/build.ninja...
+Compiling objects...
+Allowing ninja to set a default number of workers... (overridable by setting the environment variable MAX_JOBS=N)
+ninja: no work to do.
+g++ -pthread -B /usr/local/compiler_compat -Wno-unused-result -Wsign-compare -DNDEBUG -fwrapv -O2 -Wall -fPIC -O2 -isystem /usr/local/include -fPIC -O2 -isystem /usr/local/include -pthread -B /usr/local/compiler_compat -shared /output/Mooncake/mooncake-ep/build/temp.linux-x86_64-cpython-310/src/ep_py.o /output/Mooncake/mooncake-ep/build/temp.linux-x86_64-cpython-310/src/mooncake_ep_buffer.o /output/Mooncake/mooncake-ep/build/temp.linux-x86_64-cpython-310/src/mooncake_ep_kernel.o /output/Mooncake/mooncake-ep/build/temp.linux-x86_64-cpython-310/src/mooncake_ep_nvlink_kernel.o /output/Mooncake/mooncake-ep/build/temp.linux-x86_64-cpython-310/src/mooncake_ibgda/mlx5gda.o -L/usr/local/cuda/lib64/stubs -L/usr/local/lib/python3.10/site-packages/torch/lib -L/usr/local/cuda/lib64 -lcuda -libverbs -lmlx5 -lc10 -ltorch -ltorch_cpu -ltorch_python -lcudart -lc10_cuda -ltorch_cuda -o ./mooncake/ep_2_4_0.cpython-310-x86_64-linux-gnu.so -Wl,-rpath,$ORIGIN -L/output/Mooncake/mooncake-ep/../mooncake-wheel/mooncake -l:engine.so
+-- [EP] Staging ep_2_4_0.cpython-310-x86_64-linux-gnu.so -> /output/Mooncake/build_ep_abi0/ep_pg_staging
+-- [EP] Mooncake EP extension build complete
+[2/2] Building Mooncake PG Python extension(s)
+-- Found Python3: /usr/local/bin/python3.10 (found version "3.10.16") found components: Interpreter 
+-- [PG] Building with currently-installed PyTorch
+running build_ext
+/usr/local/lib/python3.10/site-packages/torch/utils/cpp_extension.py:424: UserWarning: There are no g++ version bounds defined for CUDA version 12.1
+  warnings.warn(f'There are no {compiler_name} version bounds defined for CUDA version {cuda_str_version}')
+building 'mooncake.pg_2_4_0' extension
+Emitting ninja build file /output/Mooncake/mooncake-pg/build/temp.linux-x86_64-cpython-310/build.ninja...
+Compiling objects...
+Allowing ninja to set a default number of workers... (overridable by setting the environment variable MAX_JOBS=N)
+ninja: no work to do.
+g++ -pthread -B /usr/local/compiler_compat -Wno-unused-result -Wsign-compare -DNDEBUG -fwrapv -O2 -Wall -fPIC -O2 -isystem /usr/local/include -fPIC -O2 -isystem /usr/local/include -pthread -B /usr/local/compiler_compat -shared /output/Mooncake/mooncake-pg/build/temp.linux-x86_64-cpython-310/src/connection_poller.o /output/Mooncake/mooncake-pg/build/temp.linux-x86_64-cpython-310/src/mooncake_backend.o /output/Mooncake/mooncake-pg/build/temp.linux-x86_64-cpython-310/src/mooncake_worker.o /output/Mooncake/mooncake-pg/build/temp.linux-x86_64-cpython-310/src/mooncake_worker_thread.o /output/Mooncake/mooncake-pg/build/temp.linux-x86_64-cpython-310/src/p2p_proxy.o /output/Mooncake/mooncake-pg/build/temp.linux-x86_64-cpython-310/src/pg_py.o -L/usr/local/cuda/lib64/stubs -L/usr/local/lib/python3.10/site-packages/torch/lib -L/usr/local/cuda/lib64 -lcuda -libverbs -lmlx5 -lc10 -ltorch -ltorch_cpu -ltorch_python -lcudart -lc10_cuda -ltorch_cuda -o ./mooncake/pg_2_4_0.cpython-310-x86_64-linux-gnu.so -Wl,-rpath,$ORIGIN -L/output/Mooncake/mooncake-pg/../mooncake-wheel/mooncake -l:engine.so
+-- [PG] Staging pg_2_4_0.cpython-310-x86_64-linux-gnu.so -> /output/Mooncake/build_ep_abi0/ep_pg_staging
+-- [PG] Mooncake PG extension build complete

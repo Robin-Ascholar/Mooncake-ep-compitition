@@ -265,14 +265,28 @@ int TransferEngineImpl::init(const std::string& metadata_conn_string,
         const char* force_mnnvl = getenv("MC_FORCE_MNNVL");
         const char* intra_env = getenv("MC_INTRANODE_NVLINK");
         // Explicit env var overrides take priority over HCA auto-detection
-        if (intra_env) {
+        if (getenv("MC_FORCE_TCP")) {
+            Transport* t =
+                multi_transports_->installTransport("tcp", local_topology_);
+            if (!t) {
+                LOG(ERROR) << "Failed to install TCP transport";
+                return -1;
+            }
+            LOG(INFO) << "Using TCP transport (MC_FORCE_TCP set)";
+        } else if (intra_env) {
+            Transport* tcp =
+                multi_transports_->installTransport("tcp", local_topology_);
+            if (!tcp) {
+                LOG(ERROR) << "Failed to install TCP transport";
+                return -1;
+            }
             Transport* t =
                 multi_transports_->installTransport("nvlink_intra", nullptr);
             if (!t) {
                 LOG(ERROR) << "Failed to install Intra-Node NVLink transport";
                 return -1;
             }
-            LOG(INFO) << "Using Intra-Node NVLink transport "
+            LOG(INFO) << "Using TCP + Intra-Node NVLink transport "
                          "(MC_INTRANODE_NVLINK set)";
         } else if (force_mnnvl || local_topology_->getHcaList().empty()) {
             Transport* t =

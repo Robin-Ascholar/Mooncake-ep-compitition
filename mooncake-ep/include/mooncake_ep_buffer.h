@@ -25,19 +25,24 @@ inline size_t ep_align_up_size(size_t value, size_t alignment) {
 inline size_t compact_dispatch_buffer_size_hint(
     int num_max_dispatch_tokens_per_rank, int hidden, int num_ranks) {
     const int max_topk = 8;
-    const size_t max_recv_selections =
+    const char* token_rank_unique_env = std::getenv("MC_EP_TOKEN_RANK_UNIQUE");
+    const bool token_rank_unique =
+        token_rank_unique_env != nullptr &&
+        std::strcmp(token_rank_unique_env, "0") != 0;
+    const size_t route_capacity =
+        static_cast<size_t>(num_max_dispatch_tokens_per_rank) * max_topk;
+    const size_t recv_capacity =
         static_cast<size_t>(num_ranks) *
-        static_cast<size_t>(num_max_dispatch_tokens_per_rank) * max_topk;
-    const size_t max_local_selections =
-        static_cast<size_t>(num_max_dispatch_tokens_per_rank) * max_topk;
+        static_cast<size_t>(num_max_dispatch_tokens_per_rank) *
+        (token_rank_unique ? 1 : max_topk);
     const size_t compact_meta_bytes =
         ep_align_up_size(128ULL + (1 + static_cast<size_t>(num_ranks) * 2) *
                                       sizeof(int) +
-                             max_local_selections * sizeof(int) * 2 +
-                             max_recv_selections * sizeof(int) * 3,
+                             route_capacity * sizeof(int) * 2 +
+                             recv_capacity * sizeof(int) * 3,
                          128ULL);
     const size_t compact_x_bytes =
-        ep_align_up_size(max_recv_selections * hidden * sizeof(nv_bfloat16),
+        ep_align_up_size(recv_capacity * hidden * sizeof(nv_bfloat16),
                          NUM_BUFFER_ALIGNMENT_BYTES);
     return 2 * ep_align_up_size(compact_meta_bytes + compact_x_bytes,
                                 NUM_BUFFER_ALIGNMENT_BYTES);

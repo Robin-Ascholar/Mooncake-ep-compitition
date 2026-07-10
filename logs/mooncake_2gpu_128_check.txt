@@ -1,0 +1,88 @@
+MooncakeEP high-batch benchmark
+  repo: /output/Mooncake
+  build: /output/Mooncake/build_ep_abi0
+  devices: 0,1
+  port: 29822
+  tokens=128, hidden=7168, topk=8, experts=256, processes=2
+  warmups=1, tests=2, compact=1, check=1, phase_timing=1
+  MC_EP_TRANSPORT=nvlink_only, MC_EP_COMPACT_DISPATCH=1, MC_EP_TOKEN_RANK_UNIQUE=1
+
+WARNING: Logging before InitGoogleLogging() is written to STDERR
+I0710 01:34:10.834208  3060 transfer_engine_impl.cpp:107] Transfer Engine parseHostNameWithPort. server_name: 127.0.0.1 port: 12001
+WARNING: Logging before InitGoogleLogging() is written to STDERR
+I0710 01:34:10.834218  3059 transfer_engine_impl.cpp:107] Transfer Engine parseHostNameWithPort. server_name: 127.0.0.1 port: 12001
+I0710 01:34:10.834913  3060 transfer_engine_impl.cpp:174] Transfer Engine RPC using P2P handshake, listening on 127.0.0.1:16254
+I0710 01:34:10.834945  3059 transfer_engine_impl.cpp:174] Transfer Engine RPC using P2P handshake, listening on 127.0.0.1:15058
+I0710 01:34:10.835996  3060 transfer_engine_impl.cpp:229] Auto-discovering topology...
+I0710 01:34:10.836063  3059 transfer_engine_impl.cpp:229] Auto-discovering topology...
+libibverbs: Warning: couldn't open config directory '/etc/libibverbs.d'.
+W0710 01:34:10.862419  3060 topology.cpp:156] No RDMA devices found, check your device installation
+I0710 01:34:10.862493  3060 transfer_engine_impl.cpp:244] Topology discovery complete. Found 0 HCAs.
+E0710 01:34:10.862515  3060 transfer_metadata.cpp:863] Local segment descriptor not found
+I0710 01:34:10.862533  3060 tcp_transport.cpp:541] TcpTransport: listen on port 15717
+libibverbs: Warning: couldn't open config directory '/etc/libibverbs.d'.
+W0710 01:34:10.862550  3059 topology.cpp:156] No RDMA devices found, check your device installation
+I0710 01:34:10.862649  3059 transfer_engine_impl.cpp:244] Topology discovery complete. Found 0 HCAs.
+E0710 01:34:10.862691  3059 transfer_metadata.cpp:863] Local segment descriptor not found
+I0710 01:34:10.862725  3059 tcp_transport.cpp:541] TcpTransport: listen on port 15184
+I0710 01:34:10.888036  3060 transfer_engine_impl.cpp:275] Using TCP transport (MC_FORCE_TCP set)
+I0710 01:34:10.936995  3059 transfer_engine_impl.cpp:275] Using TCP transport (MC_FORCE_TCP set)
+Allocating buffer size: 7.36 MB, MC_EP_TRANSPORT=nvlink_only
+I0710 01:34:11.470304  3060 mooncake_backend.h:152] Topology is {
+	"cpu:0" : 
+	[
+		[],
+		[]
+	],
+	"cpu:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:0" : 
+	[
+		[],
+		[]
+	],
+	"cuda:1" : 
+	[
+		[],
+		[]
+	]
+}
+E0710 01:34:11.470388  3060 mooncake_backend.h:153] Preferred HCA list is empty for location: cuda:1
+I0710 01:34:11.470405  3059 mooncake_backend.h:152] Topology is {
+	"cpu:0" : 
+	[
+		[],
+		[]
+	],
+	"cpu:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:0" : 
+	[
+		[],
+		[]
+	],
+	"cuda:1" : 
+	[
+		[],
+		[]
+	]
+}
+E0710 01:34:11.470489  3059 mooncake_backend.h:153] Preferred HCA list is empty for location: cuda:0
+I0710 01:34:11.476049  3059 mooncake_ep_buffer.cpp:417] [EP] Using NVLink-only transport on rank 0, skipping IBGDA initialization
+I0710 01:34:11.476121  3060 mooncake_ep_buffer.cpp:417] [EP] Using NVLink-only transport on rank 1, skipping IBGDA initialization
+[rank 0] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+[rank 1] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+[rank 0] compact dispatch correctness ok, recv_count=254
+[rank 1] compact dispatch correctness ok, recv_count=256
+[rank 0] compact combine correctness ok, diff=1.3521724828713388e-06
+[rank 1] compact combine correctness ok, diff=1.351510581004689e-06
+[rank 1] Compact dispatch + combine legacy_selection_bw: 174.46 GB/s, avg_t=168.29 us, min_t=168.29 us, max_t=168.29 us, deepep_style_rank_unique_bw=43.62 GB/s, selection_count=1024, rank_unique_count=256
+[rank 0] Compact dispatch + combine legacy_selection_bw: 175.46 GB/s, avg_t=167.33 us, min_t=167.33 us, max_t=167.33 us, deepep_style_rank_unique_bw=43.52 GB/s, selection_count=1024, rank_unique_count=254
+[rank 1] Compact phase timing: dispatch=90.21 us (162.74 GB/s), combine=85.28 us (172.14 GB/s), total=184.74 us (158.93 GB/s), deepep_style_rank_unique_total=39.73 GB/s
+[rank 0] Compact phase timing: dispatch=90.46 us (162.28 GB/s), combine=86.34 us (170.03 GB/s), total=185.70 us (158.11 GB/s), deepep_style_rank_unique_total=39.22 GB/s

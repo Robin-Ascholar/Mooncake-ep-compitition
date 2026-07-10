@@ -24,6 +24,33 @@ def build_inputs(num_tokens, hidden, num_experts, num_topk, rank, seed):
     return x, topk_idx, topk_weights, active_ranks
 
 
+def calc_payload_bytes(topk_idx, hidden, num_experts, num_ranks):
+    bf16_bytes = hidden * 2
+    selection_count = int((topk_idx != -1).sum().item())
+    selection_payload_bytes = bf16_bytes * selection_count
+
+    experts_per_rank = num_experts // num_ranks
+    valid = topk_idx >= 0
+    rank_idx = torch.div(
+        topk_idx.masked_fill(~valid, 0),
+        experts_per_rank,
+        rounding_mode="floor",
+    ).to(torch.long)
+    token_rank_mask = torch.zeros(
+        (topk_idx.size(0), num_ranks), dtype=torch.bool, device=topk_idx.device
+    )
+    token_rank_mask.scatter_(1, rank_idx, valid)
+    rank_unique_count = int(token_rank_mask.sum().item())
+    rank_unique_payload_bytes = bf16_bytes * rank_unique_count
+
+    return (
+        selection_payload_bytes,
+        rank_unique_payload_bytes,
+        selection_count,
+        rank_unique_count,
+    )
+
+
 def _wait_for_files(paths, timeout_secs=60):
     deadline = time.time() + timeout_secs
     while any(not os.path.exists(path) for path in paths):
@@ -227,6 +254,8 @@ def check_compact_dispatch_with_file_oracle(
 
     all_inputs = [torch.load(path, map_location="cpu", weights_only=False) for path in rank_paths]
     count = int(recv_count.detach().cpu()[0].item())
+    unique_mode = os.getenv("MC_EP_TOKEN_RANK_UNIQUE") not in (None, "", "0")
+    max_messages_per_src = args.num_tokens if unique_mode else args.num_tokens * args.num_topk
     if src_count is None:
         recv_x_cpu = recv_x[:count].detach().cpu()
         src_rank_cpu = src_rank[:count].detach().cpu()
@@ -234,7 +263,6 @@ def check_compact_dispatch_with_file_oracle(
         expert_cpu = expert[:count].detach().cpu()
     else:
         src_count_cpu = src_count.detach().cpu()
-        max_messages_per_src = args.num_tokens * args.num_topk
         row_indices = []
         for src_rank_id in range(num_ranks):
             src_n = int(src_count_cpu[src_rank_id].item())
@@ -263,11 +291,22 @@ def check_compact_dispatch_with_file_oracle(
         src_topk = item["topk_idx"]
         src_x = item["x"]
         for token_idx in range(src_topk.size(0)):
-            for topk_pos in range(src_topk.size(1)):
-                expert_id = int(src_topk[token_idx, topk_pos].item())
-                if min_expert <= expert_id < max_expert:
+            if unique_mode:
+                send_to_rank = False
+                for topk_pos in range(src_topk.size(1)):
+                    expert_id = int(src_topk[token_idx, topk_pos].item())
+                    if min_expert <= expert_id < max_expert:
+                        send_to_rank = True
+                        break
+                if send_to_rank:
                     expected_rows.append(src_x[token_idx])
-                    expected_meta.append((src_rank_id, token_idx, expert_id))
+                    expected_meta.append((src_rank_id, token_idx, -1))
+            else:
+                for topk_pos in range(src_topk.size(1)):
+                    expert_id = int(src_topk[token_idx, topk_pos].item())
+                    if min_expert <= expert_id < max_expert:
+                        expected_rows.append(src_x[token_idx])
+                        expected_meta.append((src_rank_id, token_idx, expert_id))
 
     assert count == len(expected_meta), (
         f"rank={rank} compact recv_count={count} expected={len(expected_meta)}"
@@ -321,8 +360,9 @@ def run_compact_dispatch_case(args, rank, num_ranks, cpu_group, buffer):
             args, rank, num_ranks, x, topk_idx, recv_x, src_rank, src_token, expert, recv_count, src_count
         )
 
-    num_selections = (topk_idx != -1).sum().item()
-    dispatch_comm_bytes = args.hidden * 2 * num_selections
+    dispatch_comm_bytes, dispatch_rank_unique_bytes, num_selections, rank_unique_count = (
+        calc_payload_bytes(topk_idx, args.hidden, args.num_experts, num_ranks)
+    )
     cpu_group.barrier()
     avg_t, min_t, max_t = bench(
         compact_once,
@@ -330,9 +370,11 @@ def run_compact_dispatch_case(args, rank, num_ranks, cpu_group, buffer):
         num_tests=args.num_tests,
     )
     print(
-        f"[rank {rank}] Compact dispatch bandwidth: "
+        f"[rank {rank}] Compact dispatch legacy_selection_bw: "
         f"{dispatch_comm_bytes / 1e9 / avg_t:.2f} GB/s, "
-        f"avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us",
+        f"avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us, "
+        f"deepep_style_rank_unique_bw={dispatch_rank_unique_bytes / 1e9 / avg_t:.2f} GB/s, "
+        f"selection_count={num_selections}, rank_unique_count={rank_unique_count}",
         flush=True,
     )
 
@@ -419,10 +461,11 @@ def run_compact_case(args, rank, num_ranks, cpu_group, buffer):
         _wait_event_or_sync(event)
         return combined_x
 
-    num_selections = (topk_idx != -1).sum().item()
-    bf16_bytes = args.hidden * 2
-    dispatch_comm_bytes = bf16_bytes * num_selections
-    combine_comm_bytes = bf16_bytes * num_selections
+    dispatch_comm_bytes, dispatch_rank_unique_bytes, num_selections, rank_unique_count = (
+        calc_payload_bytes(topk_idx, args.hidden, args.num_experts, num_ranks)
+    )
+    combine_comm_bytes = dispatch_comm_bytes
+    combine_rank_unique_bytes = dispatch_rank_unique_bytes
 
     cpu_group.barrier()
     avg_t, min_t, max_t = bench(
@@ -431,9 +474,11 @@ def run_compact_case(args, rank, num_ranks, cpu_group, buffer):
         num_tests=args.num_tests,
     )
     print(
-        f"[rank {rank}] Compact dispatch + combine bandwidth: "
+        f"[rank {rank}] Compact dispatch + combine legacy_selection_bw: "
         f"{(dispatch_comm_bytes + combine_comm_bytes) / 1e9 / avg_t:.2f} GB/s, "
-        f"avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us",
+        f"avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us, "
+        f"deepep_style_rank_unique_bw={(dispatch_rank_unique_bytes + combine_rank_unique_bytes) / 1e9 / avg_t:.2f} GB/s, "
+        f"selection_count={num_selections}, rank_unique_count={rank_unique_count}",
         flush=True,
     )
 
@@ -452,7 +497,8 @@ def run_compact_case(args, rank, num_ranks, cpu_group, buffer):
             f"combine={combine_t * 1e6:.2f} us "
             f"({combine_comm_bytes / 1e9 / combine_t:.2f} GB/s), "
             f"total={total_t * 1e6:.2f} us "
-            f"({(dispatch_comm_bytes + combine_comm_bytes) / 1e9 / total_t:.2f} GB/s)",
+            f"({(dispatch_comm_bytes + combine_comm_bytes) / 1e9 / total_t:.2f} GB/s), "
+            f"deepep_style_rank_unique_total={(dispatch_rank_unique_bytes + combine_rank_unique_bytes) / 1e9 / total_t:.2f} GB/s",
             flush=True,
         )
 
@@ -560,10 +606,11 @@ def run_case(args, rank, num_ranks, group, cpu_group, buffer):
         _wait_event_or_sync(event)
         return combined_x
 
-    num_selections = (topk_idx != -1).sum().item()
-    bf16_bytes = args.hidden * 2
-    dispatch_comm_bytes = bf16_bytes * num_selections
-    combine_comm_bytes = bf16_bytes * num_selections
+    dispatch_comm_bytes, dispatch_rank_unique_bytes, num_selections, rank_unique_count = (
+        calc_payload_bytes(topk_idx, args.hidden, args.num_experts, num_ranks)
+    )
+    combine_comm_bytes = dispatch_comm_bytes
+    combine_rank_unique_bytes = dispatch_rank_unique_bytes
 
     cpu_group.barrier()
     avg_t, min_t, max_t = bench(
@@ -572,9 +619,11 @@ def run_case(args, rank, num_ranks, group, cpu_group, buffer):
         num_tests=args.num_tests,
     )
     print(
-        f"[rank {rank}] Dispatch + combine bandwidth: "
+        f"[rank {rank}] Dispatch + combine legacy_selection_bw: "
         f"{(dispatch_comm_bytes + combine_comm_bytes) / 1e9 / avg_t:.2f} GB/s, "
-        f"avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us",
+        f"avg_t={avg_t * 1e6:.2f} us, min_t={min_t * 1e6:.2f} us, max_t={max_t * 1e6:.2f} us, "
+        f"deepep_style_rank_unique_bw={(dispatch_rank_unique_bytes + combine_rank_unique_bytes) / 1e9 / avg_t:.2f} GB/s, "
+        f"selection_count={num_selections}, rank_unique_count={rank_unique_count}",
         flush=True,
     )
 
@@ -593,7 +642,8 @@ def run_case(args, rank, num_ranks, group, cpu_group, buffer):
             f"combine={combine_t * 1e6:.2f} us "
             f"({combine_comm_bytes / 1e9 / combine_t:.2f} GB/s), "
             f"total={total_t * 1e6:.2f} us "
-            f"({(dispatch_comm_bytes + combine_comm_bytes) / 1e9 / total_t:.2f} GB/s)",
+            f"({(dispatch_comm_bytes + combine_comm_bytes) / 1e9 / total_t:.2f} GB/s), "
+            f"deepep_style_rank_unique_total={(dispatch_rank_unique_bytes + combine_rank_unique_bytes) / 1e9 / total_t:.2f} GB/s",
             flush=True,
         )
 

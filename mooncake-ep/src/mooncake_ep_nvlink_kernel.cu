@@ -98,6 +98,11 @@ static bool use_compact_combine_token() {
     return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
+static bool use_token_rank_unique() {
+    const char* value = std::getenv("MC_EP_TOKEN_RANK_UNIQUE");
+    return value != nullptr && std::strcmp(value, "0") != 0;
+}
+
 __host__ __device__ static inline char* message_ptr(
     char* slot_base, int dst_rank, int msg_idx, int num_ranks,
     int num_max_tokens, int num_topk, int hidden) {
@@ -200,15 +205,14 @@ __host__ __device__ static inline nv_bfloat16* direct_recv_x_ptr(
                                            num_max_tokens));
 }
 
-__host__ __device__ static inline size_t compact_meta_bytes_for_ranks(
-    int num_ranks, int max_recv_selections) {
-    const int max_local_selections = max_recv_selections / num_ranks;
+__host__ __device__ static inline size_t compact_meta_bytes_for_shape(
+    int num_ranks, int route_capacity, int recv_capacity) {
     return align_up_size(kMetadataAlignBytes +
                              (1 + num_ranks * 2) * sizeof(int) +
-                             static_cast<size_t>(max_local_selections) *
+                             static_cast<size_t>(route_capacity) *
                                  sizeof(int) * 2 +
-                             static_cast<size_t>(max_recv_selections) *
-                                 sizeof(int) * 3,
+                             static_cast<size_t>(recv_capacity) * sizeof(int) *
+                                 3,
                          kMetadataAlignBytes);
 }
 
@@ -220,18 +224,21 @@ __host__ __device__ static inline size_t compact_output_bytes_for_shape(
 }
 
 __host__ __device__ static inline size_t compact_slot_bytes(
-    int num_ranks, int max_recv_selections, int hidden) {
-    return compact_meta_bytes_for_ranks(num_ranks, max_recv_selections) +
-           compact_output_bytes_for_shape(max_recv_selections, hidden);
+    int num_ranks, int route_capacity, int recv_capacity, int hidden) {
+    return compact_meta_bytes_for_shape(num_ranks, route_capacity,
+                                        recv_capacity) +
+           compact_output_bytes_for_shape(recv_capacity, hidden);
 }
 
 __host__ __device__ static inline char* compact_slot_base(
     void* buffer, int buffer_idx, int num_ranks, int num_max_tokens,
-    int num_topk, int hidden) {
-    const int max_recv_selections = num_ranks * num_max_tokens * num_topk;
+    int num_topk, int hidden, bool token_rank_unique) {
+    const int route_capacity = num_max_tokens * num_topk;
+    const int recv_capacity =
+        num_ranks * num_max_tokens * (token_rank_unique ? 1 : num_topk);
     const size_t slot_bytes =
-        align_up_size(compact_slot_bytes(num_ranks, max_recv_selections,
-                                         hidden),
+        align_up_size(compact_slot_bytes(num_ranks, route_capacity,
+                                         recv_capacity, hidden),
                       NUM_BUFFER_ALIGNMENT_BYTES);
     return reinterpret_cast<char*>(buffer) +
            static_cast<size_t>(buffer_idx) * slot_bytes;
@@ -256,34 +263,34 @@ __host__ __device__ static inline int* compact_route_rank_ptr(char* base,
 }
 
 __host__ __device__ static inline int* compact_route_row_ptr(
-    char* base, int num_ranks, int max_recv_selections) {
-    const int max_local_selections = max_recv_selections / num_ranks;
-    return compact_route_rank_ptr(base, num_ranks) + max_local_selections;
+    char* base, int num_ranks, int route_capacity) {
+    return compact_route_rank_ptr(base, num_ranks) + route_capacity;
 }
 
 __host__ __device__ static inline int* compact_src_rank_ptr(
-    char* base, int num_ranks, int max_recv_selections) {
-    const int max_local_selections = max_recv_selections / num_ranks;
-    return compact_route_row_ptr(base, num_ranks, max_recv_selections) +
-           max_local_selections;
+    char* base, int num_ranks, int route_capacity) {
+    return compact_route_row_ptr(base, num_ranks, route_capacity) +
+           route_capacity;
 }
 
 __host__ __device__ static inline int* compact_src_token_ptr(
-    char* base, int num_ranks, int max_recv_selections) {
-    return compact_src_rank_ptr(base, num_ranks, max_recv_selections) +
-           max_recv_selections;
+    char* base, int num_ranks, int route_capacity, int recv_capacity) {
+    return compact_src_rank_ptr(base, num_ranks, route_capacity) +
+           recv_capacity;
 }
 
 __host__ __device__ static inline int* compact_expert_ptr(
-    char* base, int num_ranks, int max_recv_selections) {
-    return compact_src_token_ptr(base, num_ranks, max_recv_selections) +
-           max_recv_selections;
+    char* base, int num_ranks, int route_capacity, int recv_capacity) {
+    return compact_src_token_ptr(base, num_ranks, route_capacity,
+                                 recv_capacity) +
+           recv_capacity;
 }
 
 __host__ __device__ static inline nv_bfloat16* compact_recv_x_ptr(
-    char* base, int num_ranks, int max_recv_selections) {
+    char* base, int num_ranks, int route_capacity, int recv_capacity) {
     return reinterpret_cast<nv_bfloat16*>(
-        base + compact_meta_bytes_for_ranks(num_ranks, max_recv_selections));
+        base + compact_meta_bytes_for_shape(num_ranks, route_capacity,
+                                            recv_capacity));
 }
 
 
@@ -510,20 +517,22 @@ __global__ void direct_wait_fill_done_kernel(char* local_base, int num_ranks,
 }
 
 __global__ void compact_init_slot_kernel(char* local_base, int num_ranks,
-                                         int max_recv_selections,
+                                         int route_capacity, int recv_capacity,
                                          int ready_seq) {
     const size_t meta_bytes =
-        compact_meta_bytes_for_ranks(num_ranks, max_recv_selections);
-    const int max_local_selections = max_recv_selections / num_ranks;
+        compact_meta_bytes_for_shape(num_ranks, route_capacity,
+                                     recv_capacity);
     int* route_rank = compact_route_rank_ptr(local_base, num_ranks);
     int* route_row =
-        compact_route_row_ptr(local_base, num_ranks, max_recv_selections);
+        compact_route_row_ptr(local_base, num_ranks, route_capacity);
     int* src_rank =
-        compact_src_rank_ptr(local_base, num_ranks, max_recv_selections);
+        compact_src_rank_ptr(local_base, num_ranks, route_capacity);
     int* src_token =
-        compact_src_token_ptr(local_base, num_ranks, max_recv_selections);
+        compact_src_token_ptr(local_base, num_ranks, route_capacity,
+                              recv_capacity);
     int* expert =
-        compact_expert_ptr(local_base, num_ranks, max_recv_selections);
+        compact_expert_ptr(local_base, num_ranks, route_capacity,
+                           recv_capacity);
 
     for (size_t byte_idx = blockIdx.x * blockDim.x + threadIdx.x;
          byte_idx < meta_bytes; byte_idx += static_cast<size_t>(gridDim.x) *
@@ -531,12 +540,12 @@ __global__ void compact_init_slot_kernel(char* local_base, int num_ranks,
         reinterpret_cast<unsigned char*>(local_base)[byte_idx] = 0;
     }
     for (int idx = blockIdx.x * blockDim.x + threadIdx.x;
-         idx < max_local_selections; idx += gridDim.x * blockDim.x) {
+         idx < route_capacity; idx += gridDim.x * blockDim.x) {
         route_rank[idx] = -1;
         route_row[idx] = -1;
     }
     for (int idx = blockIdx.x * blockDim.x + threadIdx.x;
-         idx < max_recv_selections; idx += gridDim.x * blockDim.x) {
+         idx < recv_capacity; idx += gridDim.x * blockDim.x) {
         src_rank[idx] = -1;
         src_token[idx] = -1;
         expert[idx] = -1;
@@ -552,7 +561,8 @@ __global__ void compact_fill_to_peer_kernel(
     int num_experts, int rank, int num_ranks, int buffer_idx,
     int ready_seq) {
     const int total = num_tokens * num_topk;
-    const int max_recv_selections = num_ranks * num_max_tokens * num_topk;
+    const int route_capacity = num_max_tokens * num_topk;
+    const int recv_capacity = num_ranks * num_max_tokens * num_topk;
     const int lane = threadIdx.x & (kWarpSize - 1);
     const int warp = threadIdx.x / kWarpSize;
     const int warp_stride = gridDim.x * kWarpsPerBlock;
@@ -570,11 +580,13 @@ __global__ void compact_fill_to_peer_kernel(
         const int dst_rank = expert_id / num_local_experts;
         char* local_root = reinterpret_cast<char*>(ipc_peer_ptrs[rank]);
         char* local_base = compact_slot_base(local_root, buffer_idx, num_ranks,
-                                             num_max_tokens, num_topk, hidden);
+                                             num_max_tokens, num_topk, hidden,
+                                             false);
 
         char* peer_root = reinterpret_cast<char*>(ipc_peer_ptrs[dst_rank]);
         char* peer_base = compact_slot_base(peer_root, buffer_idx, num_ranks,
-                                            num_max_tokens, num_topk, hidden);
+                                            num_max_tokens, num_topk, hidden,
+                                            false);
         wait_ready_value(ready_ptr(peer_base), ready_seq);
 
         int dst_idx = 0;
@@ -585,25 +597,28 @@ __global__ void compact_fill_to_peer_kernel(
             atomic_add_system(compact_recv_count_ptr(peer_base), 1);
             EP_DEVICE_ASSERT(local_idx < max_messages_per_src);
             dst_idx = rank * max_messages_per_src + local_idx;
-            EP_DEVICE_ASSERT(dst_idx < max_recv_selections);
+            EP_DEVICE_ASSERT(dst_idx < recv_capacity);
             compact_src_rank_ptr(peer_base, num_ranks,
-                                 max_recv_selections)[dst_idx] = rank;
+                                 route_capacity)[dst_idx] = rank;
             compact_src_token_ptr(peer_base, num_ranks,
-                                  max_recv_selections)[dst_idx] = token_idx;
+                                  route_capacity, recv_capacity)[dst_idx] =
+                token_idx;
             compact_expert_ptr(peer_base, num_ranks,
-                               max_recv_selections)[dst_idx] = expert_id;
+                               route_capacity, recv_capacity)[dst_idx] =
+                expert_id;
             const int route_idx = token_idx * num_topk + topk_pos;
             compact_route_rank_ptr(local_base, num_ranks)[route_idx] =
                 dst_rank;
             compact_route_row_ptr(local_base, num_ranks,
-                                  max_recv_selections)[route_idx] = dst_idx;
+                                  route_capacity)[route_idx] = dst_idx;
         }
         dst_idx = __shfl_sync(0xffffffffu, dst_idx, 0);
 
         const int4* src = reinterpret_cast<const int4*>(
             x + static_cast<size_t>(token_idx) * hidden);
         int4* dst = reinterpret_cast<int4*>(
-            compact_recv_x_ptr(peer_base, num_ranks, max_recv_selections) +
+            compact_recv_x_ptr(peer_base, num_ranks, route_capacity,
+                               recv_capacity) +
             static_cast<size_t>(dst_idx) * hidden);
         for (int i = lane; i < vecs; i += kWarpSize) {
             dst[i] = src[i];
@@ -611,14 +626,121 @@ __global__ void compact_fill_to_peer_kernel(
     }
 }
 
+__global__ void compact_fill_to_peer_unique_kernel(
+    void* const* ipc_peer_ptrs, const nv_bfloat16* x, const int64_t* topk_idx,
+    int num_tokens, int hidden, int num_max_tokens, int num_topk,
+    int num_experts, int rank, int num_ranks, int buffer_idx,
+    int ready_seq) {
+    const int route_capacity = num_max_tokens * num_topk;
+    const int recv_capacity = num_ranks * num_max_tokens;
+    const int lane = threadIdx.x & (kWarpSize - 1);
+    const int warp = threadIdx.x / kWarpSize;
+    const int warp_stride = gridDim.x * kWarpsPerBlock;
+    const int num_local_experts = num_experts / num_ranks;
+    const int max_messages_per_src = num_max_tokens;
+    const int vecs = hidden * static_cast<int>(sizeof(nv_bfloat16)) /
+                     static_cast<int>(sizeof(int4));
+
+    for (int token_idx = blockIdx.x * kWarpsPerBlock + warp;
+         token_idx < num_tokens; token_idx += warp_stride) {
+        int dst_ranks[NUM_MAX_NVL_PEERS];
+        int num_unique = 0;
+        if (lane == 0) {
+            for (int k = 0; k < NUM_MAX_NVL_PEERS; ++k) dst_ranks[k] = -1;
+            for (int topk_pos = 0; topk_pos < num_topk; ++topk_pos) {
+                const int selection = token_idx * num_topk + topk_pos;
+                const int64_t expert_id_64 = topk_idx[selection];
+                if (expert_id_64 < 0 || expert_id_64 >= num_experts) continue;
+                const int dst_rank =
+                    static_cast<int>(expert_id_64) / num_local_experts;
+                bool seen = false;
+                for (int i = 0; i < num_unique; ++i) {
+                    if (dst_ranks[i] == dst_rank) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen && num_unique < NUM_MAX_NVL_PEERS) {
+                    dst_ranks[num_unique++] = dst_rank;
+                }
+            }
+        }
+        num_unique = __shfl_sync(0xffffffffu, num_unique, 0);
+        if (num_unique == 0) continue;
+
+        char* local_root = reinterpret_cast<char*>(ipc_peer_ptrs[rank]);
+        char* local_base = compact_slot_base(local_root, buffer_idx, num_ranks,
+                                             num_max_tokens, num_topk, hidden,
+                                             true);
+
+        const int4* src = reinterpret_cast<const int4*>(
+            x + static_cast<size_t>(token_idx) * hidden);
+        for (int unique_idx = 0; unique_idx < num_unique; ++unique_idx) {
+            int dst_rank = -1;
+            if (lane == 0) dst_rank = dst_ranks[unique_idx];
+            dst_rank = __shfl_sync(0xffffffffu, dst_rank, 0);
+            if (dst_rank < 0 || dst_rank >= num_ranks) continue;
+
+            char* peer_root = reinterpret_cast<char*>(ipc_peer_ptrs[dst_rank]);
+            char* peer_base =
+                compact_slot_base(peer_root, buffer_idx, num_ranks,
+                                  num_max_tokens, num_topk, hidden, true);
+            wait_ready_value(ready_ptr(peer_base), ready_seq);
+
+            int dst_idx = 0;
+            if (lane == 0) {
+                const int local_idx = atomic_add_system(
+                    compact_src_count_ptr(peer_base, num_ranks) + rank, 1);
+                atomic_add_system(compact_recv_count_ptr(peer_base), 1);
+                EP_DEVICE_ASSERT(local_idx < max_messages_per_src);
+                dst_idx = rank * max_messages_per_src + local_idx;
+                EP_DEVICE_ASSERT(dst_idx < recv_capacity);
+                compact_src_rank_ptr(peer_base, num_ranks,
+                                     route_capacity)[dst_idx] = rank;
+                compact_src_token_ptr(peer_base, num_ranks,
+                                      route_capacity, recv_capacity)[dst_idx] =
+                    token_idx;
+                compact_expert_ptr(peer_base, num_ranks,
+                                   route_capacity, recv_capacity)[dst_idx] =
+                    -1;
+
+                for (int topk_pos = 0; topk_pos < num_topk; ++topk_pos) {
+                    const int selection = token_idx * num_topk + topk_pos;
+                    const int64_t expert_id_64 = topk_idx[selection];
+                    if (expert_id_64 < 0 || expert_id_64 >= num_experts)
+                        continue;
+                    const int selection_dst_rank =
+                        static_cast<int>(expert_id_64) / num_local_experts;
+                    if (selection_dst_rank != dst_rank) continue;
+                    compact_route_rank_ptr(local_base, num_ranks)[selection] =
+                        dst_rank;
+                    compact_route_row_ptr(local_base, num_ranks,
+                                          route_capacity)[selection] =
+                        dst_idx;
+                }
+            }
+            dst_idx = __shfl_sync(0xffffffffu, dst_idx, 0);
+
+            int4* dst = reinterpret_cast<int4*>(
+                compact_recv_x_ptr(peer_base, num_ranks, route_capacity,
+                                   recv_capacity) +
+                static_cast<size_t>(dst_idx) * hidden);
+            for (int i = lane; i < vecs; i += kWarpSize) {
+                dst[i] = src[i];
+            }
+        }
+    }
+}
+
 __global__ void compact_mark_done_kernel(
     void* const* ipc_peer_ptrs, int rank, int num_ranks, int num_max_tokens,
     int num_topk, int hidden, int buffer_idx, int ready_seq,
-    int done_seq) {
+    int done_seq, bool token_rank_unique) {
     const int dst_rank = blockIdx.x;
     char* peer_root = reinterpret_cast<char*>(ipc_peer_ptrs[dst_rank]);
     char* peer_base = compact_slot_base(peer_root, buffer_idx, num_ranks,
-                                        num_max_tokens, num_topk, hidden);
+                                        num_max_tokens, num_topk, hidden,
+                                        token_rank_unique);
     wait_ready_value(ready_ptr(peer_base), ready_seq);
     store_release_system(compact_done_ptr(peer_base) + rank, done_seq);
 }
@@ -1136,33 +1258,40 @@ __global__ void compact_reduce_combine_kernel(
     const int64_t* topk_idx, const float* topk_weights, int rank,
     int num_ranks, int num_combined_tokens, int hidden, int num_max_tokens,
     int num_topk, int num_experts, int dispatch_buffer_idx,
-    int dispatch_done_seq) {
+    int dispatch_done_seq, bool token_rank_unique) {
     const int peer_rank = blockIdx.y;
     const int lane = threadIdx.x & (kWarpSize - 1);
     const int warp = threadIdx.x / kWarpSize;
     const int warp_stride = gridDim.x * kWarpsPerBlock;
-    const int max_recv_selections = num_ranks * num_max_tokens * num_topk;
+    const int route_capacity = num_max_tokens * num_topk;
+    const int recv_capacity =
+        num_ranks * num_max_tokens * (token_rank_unique ? 1 : num_topk);
 
     char* peer_root = reinterpret_cast<char*>(ipc_peer_ptrs[peer_rank]);
     char* peer_base =
         compact_slot_base(peer_root, dispatch_buffer_idx, num_ranks,
-                          num_max_tokens, num_topk, hidden);
+                          num_max_tokens, num_topk, hidden,
+                          token_rank_unique);
     while (load_acquire_system(compact_done_ptr(peer_base) + rank) <
            dispatch_done_seq) {
         __nanosleep(NUM_WAIT_NANOSECONDS);
     }
 
-    const int max_messages_per_src = num_max_tokens * num_topk;
+    const int max_messages_per_src =
+        num_max_tokens * (token_rank_unique ? 1 : num_topk);
     const int count = compact_src_count_ptr(peer_base, num_ranks)[rank];
     const int row_base = rank * max_messages_per_src;
     const nv_bfloat16* recv_x =
-        compact_recv_x_ptr(peer_base, num_ranks, max_recv_selections);
+        compact_recv_x_ptr(peer_base, num_ranks, route_capacity,
+                           recv_capacity);
     const int* src_rank =
-        compact_src_rank_ptr(peer_base, num_ranks, max_recv_selections);
+        compact_src_rank_ptr(peer_base, num_ranks, route_capacity);
     const int* src_token =
-        compact_src_token_ptr(peer_base, num_ranks, max_recv_selections);
+        compact_src_token_ptr(peer_base, num_ranks, route_capacity,
+                              recv_capacity);
     const int* expert =
-        compact_expert_ptr(peer_base, num_ranks, max_recv_selections);
+        compact_expert_ptr(peer_base, num_ranks, route_capacity,
+                           recv_capacity);
 
     for (int local_row = blockIdx.x * kWarpsPerBlock + warp; local_row < count;
          local_row += warp_stride) {
@@ -1194,13 +1323,15 @@ __global__ void compact_reduce_combine_kernel(
 
 __global__ void compact_wait_route_done_kernel(
     void* const* ipc_peer_ptrs, int rank, int num_ranks, int num_max_tokens,
-    int num_topk, int hidden, int dispatch_buffer_idx, int dispatch_done_seq) {
+    int num_topk, int hidden, int dispatch_buffer_idx, int dispatch_done_seq,
+    bool token_rank_unique) {
     const int peer_rank = blockIdx.x * blockDim.x + threadIdx.x;
     if (peer_rank >= num_ranks) return;
     char* peer_root = reinterpret_cast<char*>(ipc_peer_ptrs[peer_rank]);
     char* peer_base =
         compact_slot_base(peer_root, dispatch_buffer_idx, num_ranks,
-                          num_max_tokens, num_topk, hidden);
+                          num_max_tokens, num_topk, hidden,
+                          token_rank_unique);
     while (load_acquire_system(compact_done_ptr(peer_base) + rank) <
            dispatch_done_seq) {
         __nanosleep(NUM_WAIT_NANOSECONDS);
@@ -1211,22 +1342,26 @@ __global__ void compact_token_combine_kernel(
     nv_bfloat16* combined_x, void* const* ipc_peer_ptrs,
     const int64_t* topk_idx, const float* topk_weights, int rank,
     int num_ranks, int num_combined_tokens, int hidden, int num_max_tokens,
-    int num_topk, int num_experts, int dispatch_buffer_idx) {
+    int num_topk, int num_experts, int dispatch_buffer_idx,
+    bool token_rank_unique) {
     const int elem_idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int total_elems = num_combined_tokens * hidden;
     if (elem_idx >= total_elems) return;
 
     const int token_idx = elem_idx / hidden;
     const int h = elem_idx - token_idx * hidden;
-    const int max_recv_selections = num_ranks * num_max_tokens * num_topk;
+    const int route_capacity = num_max_tokens * num_topk;
+    const int recv_capacity =
+        num_ranks * num_max_tokens * (token_rank_unique ? 1 : num_topk);
 
     char* local_root = reinterpret_cast<char*>(ipc_peer_ptrs[rank]);
     char* local_base =
         compact_slot_base(local_root, dispatch_buffer_idx, num_ranks,
-                          num_max_tokens, num_topk, hidden);
+                          num_max_tokens, num_topk, hidden,
+                          token_rank_unique);
     const int* route_rank = compact_route_rank_ptr(local_base, num_ranks);
     const int* route_row =
-        compact_route_row_ptr(local_base, num_ranks, max_recv_selections);
+        compact_route_row_ptr(local_base, num_ranks, route_capacity);
 
     float accum = 0.0f;
     for (int k = 0; k < num_topk; ++k) {
@@ -1237,16 +1372,18 @@ __global__ void compact_token_combine_kernel(
         const int peer_rank = route_rank[selection];
         const int row = route_row[selection];
         if (peer_rank < 0 || peer_rank >= num_ranks || row < 0 ||
-            row >= max_recv_selections) {
+            row >= recv_capacity) {
             continue;
         }
 
         char* peer_root = reinterpret_cast<char*>(ipc_peer_ptrs[peer_rank]);
         char* peer_base =
             compact_slot_base(peer_root, dispatch_buffer_idx, num_ranks,
-                              num_max_tokens, num_topk, hidden);
+                              num_max_tokens, num_topk, hidden,
+                              token_rank_unique);
         const nv_bfloat16* recv_x =
-            compact_recv_x_ptr(peer_base, num_ranks, max_recv_selections);
+            compact_recv_x_ptr(peer_base, num_ranks, route_capacity,
+                               recv_capacity);
         const float weight = topk_weights[selection];
         accum += __bfloat162float(
                      recv_x[static_cast<size_t>(row) * hidden + h]) *
@@ -1527,42 +1664,56 @@ void nvlink_only_compact_dispatch_bf16(
     EP_HOST_ASSERT(num_tokens <= num_max_dispatch_tokens_per_rank);
     EP_HOST_ASSERT(num_experts % num_ranks == 0);
 
-    const int max_recv_selections =
-        num_ranks * num_max_dispatch_tokens_per_rank * num_topk;
+    const bool token_rank_unique = use_token_rank_unique();
+    const int route_capacity = num_max_dispatch_tokens_per_rank * num_topk;
+    const int recv_capacity =
+        num_ranks * num_max_dispatch_tokens_per_rank *
+        (token_rank_unique ? 1 : num_topk);
     const size_t slot_bytes =
-        align_up_size(compact_slot_bytes(num_ranks, max_recv_selections,
-                                         hidden),
+        align_up_size(compact_slot_bytes(num_ranks, route_capacity,
+                                         recv_capacity, hidden),
                       NUM_BUFFER_ALIGNMENT_BYTES);
     EP_HOST_ASSERT((static_cast<size_t>(buffer_idx) + 1) * slot_bytes <=
                    static_cast<size_t>(num_ep_buffer_bytes));
 
     char* local_base =
         compact_slot_base(local_buffer, buffer_idx, num_ranks,
-                          num_max_dispatch_tokens_per_rank, num_topk, hidden);
+                          num_max_dispatch_tokens_per_rank, num_topk, hidden,
+                          token_rank_unique);
 
     const int threads = kNvlinkCopyThreads;
     const size_t init_items =
-        compact_meta_bytes_for_ranks(num_ranks, max_recv_selections);
+        compact_meta_bytes_for_shape(num_ranks, route_capacity,
+                                     recv_capacity);
     const int init_blocks =
         static_cast<int>(std::min<size_t>((init_items + threads - 1) / threads,
                                           kMaxCopyBlocks));
     const int done_seq = ready_seq + 1;
 
     compact_init_slot_kernel<<<init_blocks, threads, 0, stream>>>(
-        local_base, num_ranks, max_recv_selections, ready_seq);
+        local_base, num_ranks, route_capacity, recv_capacity, ready_seq);
     CUDA_CHECK(cudaGetLastError());
 
-    const int selections = num_tokens * num_topk;
-    const int fill_blocks = copy_blocks_for_items(selections);
-    compact_fill_to_peer_kernel<<<fill_blocks, threads, 0, stream>>>(
-        ipc_peer_ptrs, reinterpret_cast<const nv_bfloat16*>(x), topk_idx,
-        num_tokens, hidden, num_max_dispatch_tokens_per_rank, num_topk,
-        num_experts, rank, num_ranks, buffer_idx, ready_seq);
+    if (token_rank_unique) {
+        const int fill_blocks = copy_blocks_for_items(num_tokens);
+        compact_fill_to_peer_unique_kernel<<<fill_blocks, threads, 0, stream>>>(
+            ipc_peer_ptrs, reinterpret_cast<const nv_bfloat16*>(x), topk_idx,
+            num_tokens, hidden, num_max_dispatch_tokens_per_rank, num_topk,
+            num_experts, rank, num_ranks, buffer_idx, ready_seq);
+    } else {
+        const int selections = num_tokens * num_topk;
+        const int fill_blocks = copy_blocks_for_items(selections);
+        compact_fill_to_peer_kernel<<<fill_blocks, threads, 0, stream>>>(
+            ipc_peer_ptrs, reinterpret_cast<const nv_bfloat16*>(x), topk_idx,
+            num_tokens, hidden, num_max_dispatch_tokens_per_rank, num_topk,
+            num_experts, rank, num_ranks, buffer_idx, ready_seq);
+    }
     CUDA_CHECK(cudaGetLastError());
 
     compact_mark_done_kernel<<<num_ranks, 1, 0, stream>>>(
         ipc_peer_ptrs, rank, num_ranks, num_max_dispatch_tokens_per_rank,
-        num_topk, hidden, buffer_idx, ready_seq, done_seq);
+        num_topk, hidden, buffer_idx, ready_seq, done_seq,
+        token_rank_unique);
     CUDA_CHECK(cudaGetLastError());
 
     compact_wait_done_kernel<<<1, 128, 0, stream>>>(
@@ -1579,6 +1730,7 @@ void nvlink_only_compact_combine_bf16(
     int dispatch_done_seq) {
     (void)local_buffer;
     const bool token_combine = use_compact_combine_token();
+    const bool token_rank_unique = use_token_rank_unique();
     EP_HOST_ASSERT(num_topk <= 8);
     EP_HOST_ASSERT(num_ranks <= NUM_MAX_NVL_PEERS);
     EP_HOST_ASSERT(hidden % (sizeof(int4) / sizeof(nv_bfloat16)) == 0);
@@ -1590,7 +1742,8 @@ void nvlink_only_compact_combine_bf16(
         const int wait_blocks = (num_ranks + threads - 1) / threads;
         compact_wait_route_done_kernel<<<wait_blocks, threads, 0, stream>>>(
             ipc_peer_ptrs, rank, num_ranks, num_max_dispatch_tokens_per_rank,
-            num_topk, hidden, dispatch_buffer_idx, dispatch_done_seq);
+            num_topk, hidden, dispatch_buffer_idx, dispatch_done_seq,
+            token_rank_unique);
         CUDA_CHECK(cudaGetLastError());
 
         const int total_elems = num_combined_tokens * hidden;
@@ -1599,7 +1752,7 @@ void nvlink_only_compact_combine_bf16(
             reinterpret_cast<nv_bfloat16*>(combined_x), ipc_peer_ptrs,
             topk_idx, topk_weights, rank, num_ranks, num_combined_tokens,
             hidden, num_max_dispatch_tokens_per_rank, num_topk, num_experts,
-            dispatch_buffer_idx);
+            dispatch_buffer_idx, token_rank_unique);
         CUDA_CHECK(cudaGetLastError());
     } else {
         CUDA_CHECK(cudaMemsetAsync(combined_accum, 0,
@@ -1612,7 +1765,7 @@ void nvlink_only_compact_combine_bf16(
             combined_accum, ipc_peer_ptrs, topk_idx, topk_weights, rank,
             num_ranks, num_combined_tokens, hidden,
             num_max_dispatch_tokens_per_rank, num_topk, num_experts,
-            dispatch_buffer_idx, dispatch_done_seq);
+            dispatch_buffer_idx, dispatch_done_seq, token_rank_unique);
         CUDA_CHECK(cudaGetLastError());
 
         const int total_elems = num_combined_tokens * hidden;

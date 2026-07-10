@@ -19,11 +19,18 @@
 
 namespace mooncake {
 
+#if CUDA_VERSION >= 12030
+#define MOONCAKE_PG_HAS_FABRIC_MEM 1
+#else
+#define MOONCAKE_PG_HAS_FABRIC_MEM 0
+#endif
+
 // Same check as nvlink_transport.cpp and mooncake_ep_buffer.cpp.
 // On MNNVL clusters all GPUs support fabric mem handles, meaning
 // NVLink transport can only access cuMemCreate(FABRIC) memory
 // cross-node -- CPU heap buffers are invisible to remote peers.
 static bool supportFabricMem() {
+#if MOONCAKE_PG_HAS_FABRIC_MEM
     const char* nvlink_ipc = getenv("MC_USE_NVLINK_IPC");
 
     bool fabric_enabled = nvlink_ipc && strcmp(nvlink_ipc, "0") == 0;
@@ -40,6 +47,9 @@ static bool supportFabricMem() {
         if (!supported) return false;
     }
     return true;
+#else
+    return false;
+#endif
 }
 ConnectionContext::ConnectionContext(int backendIndex, int rank, int size,
                                      bool isDummy,

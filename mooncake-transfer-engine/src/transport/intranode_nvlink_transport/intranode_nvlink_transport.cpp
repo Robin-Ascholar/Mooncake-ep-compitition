@@ -295,8 +295,7 @@ int IntraNodeNvlinkTransport::registerLocalMemory(void *addr, size_t length,
     }
 
     if (attr.type != cudaMemoryTypeDevice) {
-        LOG(ERROR) << "Unsupported memory type, " << addr << " " << attr.type;
-        return -1;
+        return 0;
     }
 
     // Resolve the true cudaMalloc base address. Framework caching allocators
@@ -357,7 +356,9 @@ int IntraNodeNvlinkTransport::unregisterLocalMemory(void *addr,
 
     {
         std::lock_guard<std::mutex> lock(register_mutex_);
-        registered_base_addrs_.erase((uint64_t)key_ptr);
+        if (!registered_base_addrs_.erase((uint64_t)key_ptr)) {
+            return 0;
+        }
     }
     return metadata_->removeLocalMemoryBuffer(key_ptr, update_metadata);
 }

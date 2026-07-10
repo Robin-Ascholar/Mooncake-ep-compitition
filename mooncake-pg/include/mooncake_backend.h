@@ -10,6 +10,7 @@
 #include <p2p_proxy.h>
 #include <sys/types.h>
 #include <torch/torch.h>
+#include <torch/version.h>
 #include <torch/csrc/distributed/c10d/Backend.hpp>
 #include <transfer_engine.h>
 
@@ -60,7 +61,7 @@ class MooncakeBackend final : public ::c10d::Backend {
      * @return The stored backend options, or null when the backend was created
      * without explicit Mooncake options.
      */
-    c10::intrusive_ptr<::c10d::Backend::Options> getBackendOptions() override {
+    c10::intrusive_ptr<::c10d::Backend::Options> getBackendOptions() {
         return c10::static_intrusive_pointer_cast<::c10d::Backend::Options>(
             options_);
     }
@@ -116,7 +117,7 @@ class MooncakeBackend final : public ::c10d::Backend {
         std::vector<std::vector<at::Tensor>>& inputTensors,
         const c10d::ScatterOptions& opts) override;
 
-    void shutdown() override;
+    void shutdown();
 
     static void setHostIp(const std::string& hostIp) { hostIp_ = hostIp; }
 

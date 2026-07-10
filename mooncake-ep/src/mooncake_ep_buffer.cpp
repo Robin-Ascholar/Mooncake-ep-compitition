@@ -26,6 +26,11 @@ static inline bool use_compact_combine_token_env() {
     return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
+static inline bool use_token_rank_unique_env() {
+    const char* value = std::getenv("MC_EP_TOKEN_RANK_UNIQUE");
+    return value != nullptr && std::strcmp(value, "0") != 0;
+}
+
 static constexpr size_t kDirectMetadataAlignBytes = 128;
 static constexpr size_t kDirectMessageHeaderBytes = 16;
 
@@ -138,15 +143,15 @@ static inline nv_bfloat16* direct_recv_x_ptr(char* base, int num_ranks,
                                            num_max_tokens));
 }
 
-static inline size_t compact_meta_bytes_for_ranks(int num_ranks,
-                                                  int max_recv_selections) {
-    const int max_local_selections = max_recv_selections / num_ranks;
+static inline size_t compact_meta_bytes_for_shape(int num_ranks,
+                                                  int route_capacity,
+                                                  int recv_capacity) {
     return align_up_size(kDirectMetadataAlignBytes +
                              (1 + num_ranks * 2) * sizeof(int) +
-                             static_cast<size_t>(max_local_selections) *
+                             static_cast<size_t>(route_capacity) *
                                  sizeof(int) * 2 +
-                             static_cast<size_t>(max_recv_selections) *
-                                 sizeof(int) * 3,
+                             static_cast<size_t>(recv_capacity) * sizeof(int) *
+                                 3,
                          kDirectMetadataAlignBytes);
 }
 
@@ -157,19 +162,23 @@ static inline size_t compact_output_bytes_for_shape(int max_recv_selections,
                          NUM_BUFFER_ALIGNMENT_BYTES);
 }
 
-static inline size_t compact_slot_bytes(int num_ranks,
-                                        int max_recv_selections, int hidden) {
-    return compact_meta_bytes_for_ranks(num_ranks, max_recv_selections) +
-           compact_output_bytes_for_shape(max_recv_selections, hidden);
+static inline size_t compact_slot_bytes(int num_ranks, int route_capacity,
+                                        int recv_capacity, int hidden) {
+    return compact_meta_bytes_for_shape(num_ranks, route_capacity,
+                                        recv_capacity) +
+           compact_output_bytes_for_shape(recv_capacity, hidden);
 }
 
 static inline char* compact_slot_base(void* buffer, int buffer_idx,
                                       int num_ranks, int num_max_tokens,
                                       int num_topk, int hidden) {
-    const int max_recv_selections = num_ranks * num_max_tokens * num_topk;
+    const int route_capacity = num_max_tokens * num_topk;
+    const int recv_capacity =
+        num_ranks * num_max_tokens *
+        (use_token_rank_unique_env() ? 1 : num_topk);
     const size_t slot_bytes =
-        align_up_size(compact_slot_bytes(num_ranks, max_recv_selections,
-                                         hidden),
+        align_up_size(compact_slot_bytes(num_ranks, route_capacity,
+                                         recv_capacity, hidden),
                       NUM_BUFFER_ALIGNMENT_BYTES);
     return reinterpret_cast<char*>(buffer) +
            static_cast<size_t>(buffer_idx) * slot_bytes;
@@ -192,34 +201,36 @@ static inline int* compact_route_rank_ptr(char* base, int num_ranks) {
 }
 
 static inline int* compact_route_row_ptr(char* base, int num_ranks,
-                                         int max_recv_selections) {
-    const int max_local_selections = max_recv_selections / num_ranks;
-    return compact_route_rank_ptr(base, num_ranks) + max_local_selections;
+                                         int route_capacity) {
+    return compact_route_rank_ptr(base, num_ranks) + route_capacity;
 }
 
 static inline int* compact_src_rank_ptr(char* base, int num_ranks,
-                                        int max_recv_selections) {
-    const int max_local_selections = max_recv_selections / num_ranks;
-    return compact_route_row_ptr(base, num_ranks, max_recv_selections) +
-           max_local_selections;
+                                        int route_capacity) {
+    return compact_route_row_ptr(base, num_ranks, route_capacity) +
+           route_capacity;
 }
 
 static inline int* compact_src_token_ptr(char* base, int num_ranks,
-                                         int max_recv_selections) {
-    return compact_src_rank_ptr(base, num_ranks, max_recv_selections) +
-           max_recv_selections;
+                                         int route_capacity,
+                                         int recv_capacity) {
+    return compact_src_rank_ptr(base, num_ranks, route_capacity) +
+           recv_capacity;
 }
 
 static inline int* compact_expert_ptr(char* base, int num_ranks,
-                                      int max_recv_selections) {
-    return compact_src_token_ptr(base, num_ranks, max_recv_selections) +
-           max_recv_selections;
+                                      int route_capacity, int recv_capacity) {
+    return compact_src_token_ptr(base, num_ranks, route_capacity,
+                                 recv_capacity) +
+           recv_capacity;
 }
 
 static inline nv_bfloat16* compact_recv_x_ptr(char* base, int num_ranks,
-                                              int max_recv_selections) {
+                                              int route_capacity,
+                                              int recv_capacity) {
     return reinterpret_cast<nv_bfloat16*>(
-        base + compact_meta_bytes_for_ranks(num_ranks, max_recv_selections));
+        base + compact_meta_bytes_for_shape(num_ranks, route_capacity,
+                                            recv_capacity));
 }
 
 }  // namespace
@@ -674,8 +685,10 @@ MooncakeEpBuffer::compact_dispatch(const torch::Tensor& x,
     auto num_tokens = static_cast<int>(x.size(0));
     auto hidden = static_cast<int>(x.size(1));
     auto num_topk = static_cast<int>(topk_idx.size(1));
-    const int max_recv_selections =
-        num_ranks * num_max_dispatch_tokens_per_rank * num_topk;
+    const int route_capacity = num_max_dispatch_tokens_per_rank * num_topk;
+    const int recv_capacity =
+        num_ranks * num_max_dispatch_tokens_per_rank *
+        (use_token_rank_unique_env() ? 1 : num_topk);
 
     auto compute_stream = at::cuda::getCurrentCUDAStream();
     auto launch_stream = comm_stream;
@@ -690,18 +703,21 @@ MooncakeEpBuffer::compact_dispatch(const torch::Tensor& x,
         compact_slot_base(gdr_buffer, dispatch_buffer_idx, num_ranks,
                           num_max_dispatch_tokens_per_rank, num_topk, hidden);
     auto compact_recv_x = torch::from_blob(
-        compact_recv_x_ptr(compact_base, num_ranks, max_recv_selections),
-        {max_recv_selections, hidden}, x.options().dtype(torch::kBFloat16));
+        compact_recv_x_ptr(compact_base, num_ranks, route_capacity,
+                           recv_capacity),
+        {recv_capacity, hidden}, x.options().dtype(torch::kBFloat16));
     auto compact_src_rank = torch::from_blob(
-        compact_src_rank_ptr(compact_base, num_ranks, max_recv_selections),
-        {max_recv_selections},
+        compact_src_rank_ptr(compact_base, num_ranks, route_capacity),
+        {recv_capacity},
         torch::dtype(torch::kInt32).device(torch::kCUDA));
     auto compact_src_token = torch::from_blob(
-        compact_src_token_ptr(compact_base, num_ranks, max_recv_selections),
-        {max_recv_selections}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+        compact_src_token_ptr(compact_base, num_ranks, route_capacity,
+                              recv_capacity),
+        {recv_capacity}, torch::dtype(torch::kInt32).device(torch::kCUDA));
     auto compact_expert = torch::from_blob(
-        compact_expert_ptr(compact_base, num_ranks, max_recv_selections),
-        {max_recv_selections}, torch::dtype(torch::kInt32).device(torch::kCUDA));
+        compact_expert_ptr(compact_base, num_ranks, route_capacity,
+                           recv_capacity),
+        {recv_capacity}, torch::dtype(torch::kInt32).device(torch::kCUDA));
     auto compact_recv_count = torch::from_blob(
         compact_recv_count_ptr(compact_base), {1},
         torch::dtype(torch::kInt32).device(torch::kCUDA));

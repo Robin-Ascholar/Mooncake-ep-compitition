@@ -1,0 +1,562 @@
+MooncakeEP high-batch benchmark
+  repo: /output/Mooncake
+  build: /output/Mooncake/build_ep_abi0
+  devices: 0,1,2,3,4,5,6,7
+  port: 29825
+  tokens=16384, hidden=7168, topk=8, experts=256, processes=8
+  warmups=1, tests=2, compact=1, check=1, phase_timing=1
+  MC_EP_TRANSPORT=nvlink_only, MC_EP_COMPACT_DISPATCH=1, MC_EP_TOKEN_RANK_UNIQUE=1
+
+WARNING: Logging before InitGoogleLogging() is written to STDERR
+I0710 01:35:02.750977  4306 transfer_engine_impl.cpp:107] Transfer Engine parseHostNameWithPort. server_name: 127.0.0.1 port: 12001
+I0710 01:35:02.751143  4306 transfer_engine_impl.cpp:174] Transfer Engine RPC using P2P handshake, listening on 127.0.0.1:15724
+I0710 01:35:02.751340  4306 transfer_engine_impl.cpp:229] Auto-discovering topology...
+libibverbs: Warning: couldn't open config directory '/etc/libibverbs.d'.
+W0710 01:35:02.751714  4306 topology.cpp:156] No RDMA devices found, check your device installation
+I0710 01:35:02.751847  4306 transfer_engine_impl.cpp:244] Topology discovery complete. Found 0 HCAs.
+E0710 01:35:02.751899  4306 transfer_metadata.cpp:863] Local segment descriptor not found
+I0710 01:35:02.751937  4306 tcp_transport.cpp:541] TcpTransport: listen on port 16108
+I0710 01:35:02.752211  4306 transfer_engine_impl.cpp:275] Using TCP transport (MC_FORCE_TCP set)
+WARNING: Logging before InitGoogleLogging() is written to STDERR
+I0710 01:35:02.895509  4300 transfer_engine_impl.cpp:107] Transfer Engine parseHostNameWithPort. server_name: 127.0.0.1 port: 12001
+I0710 01:35:02.895614  4300 transfer_engine_impl.cpp:174] Transfer Engine RPC using P2P handshake, listening on 127.0.0.1:15241
+I0710 01:35:02.895746  4300 transfer_engine_impl.cpp:229] Auto-discovering topology...
+libibverbs: Warning: couldn't open config directory '/etc/libibverbs.d'.
+W0710 01:35:02.896008  4300 topology.cpp:156] No RDMA devices found, check your device installation
+I0710 01:35:02.896097  4300 transfer_engine_impl.cpp:244] Topology discovery complete. Found 0 HCAs.
+E0710 01:35:02.896129  4300 transfer_metadata.cpp:863] Local segment descriptor not found
+I0710 01:35:02.896155  4300 tcp_transport.cpp:541] TcpTransport: listen on port 15062
+I0710 01:35:02.896318  4300 transfer_engine_impl.cpp:275] Using TCP transport (MC_FORCE_TCP set)
+WARNING: Logging before InitGoogleLogging() is written to STDERR
+I0710 01:35:02.922421  4301 transfer_engine_impl.cpp:107] Transfer Engine parseHostNameWithPort. server_name: 127.0.0.1 port: 12001
+I0710 01:35:02.922511  4301 transfer_engine_impl.cpp:174] Transfer Engine RPC using P2P handshake, listening on 127.0.0.1:16816
+I0710 01:35:02.922639  4301 transfer_engine_impl.cpp:229] Auto-discovering topology...
+libibverbs: Warning: couldn't open config directory '/etc/libibverbs.d'.
+W0710 01:35:02.922849  4301 topology.cpp:156] No RDMA devices found, check your device installation
+I0710 01:35:02.922910  4301 transfer_engine_impl.cpp:244] Topology discovery complete. Found 0 HCAs.
+E0710 01:35:02.922940  4301 transfer_metadata.cpp:863] Local segment descriptor not found
+I0710 01:35:02.922958  4301 tcp_transport.cpp:541] TcpTransport: listen on port 15964
+WARNING: Logging before InitGoogleLogging() is written to STDERR
+I0710 01:35:02.923028  4303 transfer_engine_impl.cpp:107] Transfer Engine parseHostNameWithPort. server_name: 127.0.0.1 port: 12001
+I0710 01:35:02.923084  4301 transfer_engine_impl.cpp:275] Using TCP transport (MC_FORCE_TCP set)
+I0710 01:35:02.923117  4303 transfer_engine_impl.cpp:174] Transfer Engine RPC using P2P handshake, listening on 127.0.0.1:16538
+I0710 01:35:02.923276  4303 transfer_engine_impl.cpp:229] Auto-discovering topology...
+libibverbs: Warning: couldn't open config directory '/etc/libibverbs.d'.
+W0710 01:35:02.923476  4303 topology.cpp:156] No RDMA devices found, check your device installation
+I0710 01:35:02.923547  4303 transfer_engine_impl.cpp:244] Topology discovery complete. Found 0 HCAs.
+E0710 01:35:02.923573  4303 transfer_metadata.cpp:863] Local segment descriptor not found
+I0710 01:35:02.923594  4303 tcp_transport.cpp:541] TcpTransport: listen on port 15696
+I0710 01:35:02.923730  4303 transfer_engine_impl.cpp:275] Using TCP transport (MC_FORCE_TCP set)
+WARNING: Logging before InitGoogleLogging() is written to STDERR
+I0710 01:35:02.928483  4305 transfer_engine_impl.cpp:107] Transfer Engine parseHostNameWithPort. server_name: 127.0.0.1 port: 12001
+I0710 01:35:02.928535  4305 transfer_engine_impl.cpp:174] Transfer Engine RPC using P2P handshake, listening on 127.0.0.1:16482
+I0710 01:35:02.928596  4305 transfer_engine_impl.cpp:229] Auto-discovering topology...
+libibverbs: Warning: couldn't open config directory '/etc/libibverbs.d'.
+W0710 01:35:02.928718  4305 topology.cpp:156] No RDMA devices found, check your device installation
+I0710 01:35:02.928762  4305 transfer_engine_impl.cpp:244] Topology discovery complete. Found 0 HCAs.
+E0710 01:35:02.928778  4305 transfer_metadata.cpp:863] Local segment descriptor not found
+I0710 01:35:02.928789  4305 tcp_transport.cpp:541] TcpTransport: listen on port 15974
+I0710 01:35:02.928884  4305 transfer_engine_impl.cpp:275] Using TCP transport (MC_FORCE_TCP set)
+WARNING: Logging before InitGoogleLogging() is written to STDERR
+I0710 01:35:02.938349  4302 transfer_engine_impl.cpp:107] Transfer Engine parseHostNameWithPort. server_name: 127.0.0.1 port: 12001
+I0710 01:35:02.938397  4302 transfer_engine_impl.cpp:174] Transfer Engine RPC using P2P handshake, listening on 127.0.0.1:16767
+I0710 01:35:02.938457  4302 transfer_engine_impl.cpp:229] Auto-discovering topology...
+libibverbs: Warning: couldn't open config directory '/etc/libibverbs.d'.
+W0710 01:35:02.938578  4302 topology.cpp:156] No RDMA devices found, check your device installation
+I0710 01:35:02.938623  4302 transfer_engine_impl.cpp:244] Topology discovery complete. Found 0 HCAs.
+E0710 01:35:02.938637  4302 transfer_metadata.cpp:863] Local segment descriptor not found
+I0710 01:35:02.938649  4302 tcp_transport.cpp:541] TcpTransport: listen on port 15220
+I0710 01:35:02.938724  4302 transfer_engine_impl.cpp:275] Using TCP transport (MC_FORCE_TCP set)
+WARNING: Logging before InitGoogleLogging() is written to STDERR
+I0710 01:35:02.953287  4304 transfer_engine_impl.cpp:107] Transfer Engine parseHostNameWithPort. server_name: 127.0.0.1 port: 12001
+I0710 01:35:02.953336  4304 transfer_engine_impl.cpp:174] Transfer Engine RPC using P2P handshake, listening on 127.0.0.1:16214
+I0710 01:35:02.953406  4304 transfer_engine_impl.cpp:229] Auto-discovering topology...
+libibverbs: Warning: couldn't open config directory '/etc/libibverbs.d'.
+W0710 01:35:02.953536  4304 topology.cpp:156] No RDMA devices found, check your device installation
+I0710 01:35:02.953575  4304 transfer_engine_impl.cpp:244] Topology discovery complete. Found 0 HCAs.
+E0710 01:35:02.953598  4304 transfer_metadata.cpp:863] Local segment descriptor not found
+I0710 01:35:02.953610  4304 tcp_transport.cpp:541] TcpTransport: listen on port 16812
+I0710 01:35:02.953696  4304 transfer_engine_impl.cpp:275] Using TCP transport (MC_FORCE_TCP set)
+WARNING: Logging before InitGoogleLogging() is written to STDERR
+I0710 01:35:02.954573  4299 transfer_engine_impl.cpp:107] Transfer Engine parseHostNameWithPort. server_name: 127.0.0.1 port: 12001
+I0710 01:35:02.954615  4299 transfer_engine_impl.cpp:174] Transfer Engine RPC using P2P handshake, listening on 127.0.0.1:15285
+I0710 01:35:02.954684  4299 transfer_engine_impl.cpp:229] Auto-discovering topology...
+libibverbs: Warning: couldn't open config directory '/etc/libibverbs.d'.
+W0710 01:35:02.954802  4299 topology.cpp:156] No RDMA devices found, check your device installation
+I0710 01:35:02.954843  4299 transfer_engine_impl.cpp:244] Topology discovery complete. Found 0 HCAs.
+E0710 01:35:02.954859  4299 transfer_metadata.cpp:863] Local segment descriptor not found
+I0710 01:35:02.954869  4299 tcp_transport.cpp:541] TcpTransport: listen on port 16582
+I0710 01:35:02.954948  4299 transfer_engine_impl.cpp:275] Using TCP transport (MC_FORCE_TCP set)
+I0710 01:35:03.387522  4304 mooncake_backend.h:152] Topology is {
+	"cpu:0" : 
+	[
+		[],
+		[]
+	],
+	"cpu:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:0" : 
+	[
+		[],
+		[]
+	],
+	"cuda:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:2" : 
+	[
+		[],
+		[]
+	],
+	"cuda:3" : 
+	[
+		[],
+		[]
+	],
+	"cuda:4" : 
+	[
+		[],
+		[]
+	],
+	"cuda:5" : 
+	[
+		[],
+		[]
+	],
+	"cuda:6" : 
+	[
+		[],
+		[]
+	],
+	"cuda:7" : 
+	[
+		[],
+		[]
+	]
+}
+E0710 01:35:03.387583  4304 mooncake_backend.h:153] Preferred HCA list is empty for location: cuda:5
+I0710 01:35:03.390758  4304 mooncake_ep_buffer.cpp:417] [EP] Using NVLink-only transport on rank 5, skipping IBGDA initialization
+I0710 01:35:03.400179  4303 mooncake_backend.h:152] Topology is {
+	"cpu:0" : 
+	[
+		[],
+		[]
+	],
+	"cpu:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:0" : 
+	[
+		[],
+		[]
+	],
+	"cuda:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:2" : 
+	[
+		[],
+		[]
+	],
+	"cuda:3" : 
+	[
+		[],
+		[]
+	],
+	"cuda:4" : 
+	[
+		[],
+		[]
+	],
+	"cuda:5" : 
+	[
+		[],
+		[]
+	],
+	"cuda:6" : 
+	[
+		[],
+		[]
+	],
+	"cuda:7" : 
+	[
+		[],
+		[]
+	]
+}
+E0710 01:35:03.400240  4303 mooncake_backend.h:153] Preferred HCA list is empty for location: cuda:4
+I0710 01:35:03.402215  4302 mooncake_backend.h:152] Topology is {
+	"cpu:0" : 
+	[
+		[],
+		[]
+	],
+	"cpu:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:0" : 
+	[
+		[],
+		[]
+	],
+	"cuda:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:2" : 
+	[
+		[],
+		[]
+	],
+	"cuda:3" : 
+	[
+		[],
+		[]
+	],
+	"cuda:4" : 
+	[
+		[],
+		[]
+	],
+	"cuda:5" : 
+	[
+		[],
+		[]
+	],
+	"cuda:6" : 
+	[
+		[],
+		[]
+	],
+	"cuda:7" : 
+	[
+		[],
+		[]
+	]
+}
+E0710 01:35:03.402258  4302 mooncake_backend.h:153] Preferred HCA list is empty for location: cuda:3
+I0710 01:35:03.403661  4303 mooncake_ep_buffer.cpp:417] [EP] Using NVLink-only transport on rank 4, skipping IBGDA initialization
+I0710 01:35:03.404842  4300 mooncake_backend.h:152] Topology is {
+	"cpu:0" : 
+	[
+		[],
+		[]
+	],
+	"cpu:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:0" : 
+	[
+		[],
+		[]
+	],
+	"cuda:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:2" : 
+	[
+		[],
+		[]
+	],
+	"cuda:3" : 
+	[
+		[],
+		[]
+	],
+	"cuda:4" : 
+	[
+		[],
+		[]
+	],
+	"cuda:5" : 
+	[
+		[],
+		[]
+	],
+	"cuda:6" : 
+	[
+		[],
+		[]
+	],
+	"cuda:7" : 
+	[
+		[],
+		[]
+	]
+}
+E0710 01:35:03.404903  4300 mooncake_backend.h:153] Preferred HCA list is empty for location: cuda:1
+I0710 01:35:03.405714  4302 mooncake_ep_buffer.cpp:417] [EP] Using NVLink-only transport on rank 3, skipping IBGDA initialization
+I0710 01:35:03.408496  4300 mooncake_ep_buffer.cpp:417] [EP] Using NVLink-only transport on rank 1, skipping IBGDA initialization
+Allocating buffer size: 3763.34 MB, MC_EP_TRANSPORT=nvlink_only
+I0710 01:35:03.421723  4299 mooncake_backend.h:152] Topology is {
+	"cpu:0" : 
+	[
+		[],
+		[]
+	],
+	"cpu:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:0" : 
+	[
+		[],
+		[]
+	],
+	"cuda:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:2" : 
+	[
+		[],
+		[]
+	],
+	"cuda:3" : 
+	[
+		[],
+		[]
+	],
+	"cuda:4" : 
+	[
+		[],
+		[]
+	],
+	"cuda:5" : 
+	[
+		[],
+		[]
+	],
+	"cuda:6" : 
+	[
+		[],
+		[]
+	],
+	"cuda:7" : 
+	[
+		[],
+		[]
+	]
+}
+E0710 01:35:03.421784  4299 mooncake_backend.h:153] Preferred HCA list is empty for location: cuda:0
+I0710 01:35:03.425040  4299 mooncake_ep_buffer.cpp:417] [EP] Using NVLink-only transport on rank 0, skipping IBGDA initialization
+I0710 01:35:03.429996  4301 mooncake_backend.h:152] Topology is {
+	"cpu:0" : 
+	[
+		[],
+		[]
+	],
+	"cpu:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:0" : 
+	[
+		[],
+		[]
+	],
+	"cuda:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:2" : 
+	[
+		[],
+		[]
+	],
+	"cuda:3" : 
+	[
+		[],
+		[]
+	],
+	"cuda:4" : 
+	[
+		[],
+		[]
+	],
+	"cuda:5" : 
+	[
+		[],
+		[]
+	],
+	"cuda:6" : 
+	[
+		[],
+		[]
+	],
+	"cuda:7" : 
+	[
+		[],
+		[]
+	]
+}
+E0710 01:35:03.430058  4301 mooncake_backend.h:153] Preferred HCA list is empty for location: cuda:2
+I0710 01:35:03.433379  4301 mooncake_ep_buffer.cpp:417] [EP] Using NVLink-only transport on rank 2, skipping IBGDA initialization
+I0710 01:35:03.434712  4305 mooncake_backend.h:152] Topology is {
+	"cpu:0" : 
+	[
+		[],
+		[]
+	],
+	"cpu:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:0" : 
+	[
+		[],
+		[]
+	],
+	"cuda:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:2" : 
+	[
+		[],
+		[]
+	],
+	"cuda:3" : 
+	[
+		[],
+		[]
+	],
+	"cuda:4" : 
+	[
+		[],
+		[]
+	],
+	"cuda:5" : 
+	[
+		[],
+		[]
+	],
+	"cuda:6" : 
+	[
+		[],
+		[]
+	],
+	"cuda:7" : 
+	[
+		[],
+		[]
+	]
+}
+E0710 01:35:03.434770  4305 mooncake_backend.h:153] Preferred HCA list is empty for location: cuda:6
+I0710 01:35:03.438150  4305 mooncake_ep_buffer.cpp:417] [EP] Using NVLink-only transport on rank 6, skipping IBGDA initialization
+I0710 01:35:03.471063  4306 mooncake_backend.h:152] Topology is {
+	"cpu:0" : 
+	[
+		[],
+		[]
+	],
+	"cpu:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:0" : 
+	[
+		[],
+		[]
+	],
+	"cuda:1" : 
+	[
+		[],
+		[]
+	],
+	"cuda:2" : 
+	[
+		[],
+		[]
+	],
+	"cuda:3" : 
+	[
+		[],
+		[]
+	],
+	"cuda:4" : 
+	[
+		[],
+		[]
+	],
+	"cuda:5" : 
+	[
+		[],
+		[]
+	],
+	"cuda:6" : 
+	[
+		[],
+		[]
+	],
+	"cuda:7" : 
+	[
+		[],
+		[]
+	]
+}
+E0710 01:35:03.471103  4306 mooncake_backend.h:153] Preferred HCA list is empty for location: cuda:7
+I0710 01:35:03.473780  4306 mooncake_ep_buffer.cpp:417] [EP] Using NVLink-only transport on rank 7, skipping IBGDA initialization
+[rank 5] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+[rank 7] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+[rank 2] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+[rank 4] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+[rank 6] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+[rank 1] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+[rank 0] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+[rank 3] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+[rank 7] compact dispatch correctness ok, recv_count=86486
+[rank 6] compact dispatch correctness ok, recv_count=86815
+[rank 7] compact combine correctness ok, diff=1.3459928895898088e-06
+[rank 6] compact combine correctness ok, diff=1.3448080047329114e-06
+[rank 3] compact dispatch correctness ok, recv_count=86656
+[rank 1] compact dispatch correctness ok, recv_count=86702
+[rank 3] compact combine correctness ok, diff=1.3474261929546927e-06
+[rank 1] compact combine correctness ok, diff=1.3450913921575491e-06
+[rank 2] compact dispatch correctness ok, recv_count=86568
+[rank 5] compact dispatch correctness ok, recv_count=86692
+[rank 0] compact dispatch correctness ok, recv_count=86804
+[rank 5] compact combine correctness ok, diff=1.3440659925034737e-06
+[rank 2] compact combine correctness ok, diff=1.346223618581277e-06
+[rank 4] compact dispatch correctness ok, recv_count=86896
+[rank 0] compact combine correctness ok, diff=1.3441468248442945e-06
+[rank 4] compact combine correctness ok, diff=1.3455855784050286e-06
+[rank 5] Compact dispatch + combine legacy_selection_bw: 221.28 GB/s, avg_t=16983.65 us, min_t=16983.65 us, max_t=16983.65 us, deepep_style_rank_unique_bw=146.22 GB/s, selection_count=131072, rank_unique_count=86614
+[rank 2] Compact dispatch + combine legacy_selection_bw: 221.47 GB/s, avg_t=16968.51 us, min_t=16968.51 us, max_t=16968.51 us, deepep_style_rank_unique_bw=146.36 GB/s, selection_count=131072, rank_unique_count=86616
+[rank 1] Compact dispatch + combine legacy_selection_bw: 221.23 GB/s, avg_t=16987.10 us, min_t=16987.10 us, max_t=16987.10 us, deepep_style_rank_unique_bw=146.26 GB/s, selection_count=131072, rank_unique_count=86654
+[rank 3] Compact dispatch + combine legacy_selection_bw: 221.26 GB/s, avg_t=16984.77 us, min_t=16984.77 us, max_t=16984.77 us, deepep_style_rank_unique_bw=146.35 GB/s, selection_count=131072, rank_unique_count=86697
+[rank 7] Compact dispatch + combine legacy_selection_bw: 221.30 GB/s, avg_t=16981.79 us, min_t=16981.79 us, max_t=16981.79 us, deepep_style_rank_unique_bw=146.67 GB/s, selection_count=131072, rank_unique_count=86872
+[rank 6] Compact dispatch + combine legacy_selection_bw: 221.44 GB/s, avg_t=16971.14 us, min_t=16971.14 us, max_t=16971.14 us, deepep_style_rank_unique_bw=146.88 GB/s, selection_count=131072, rank_unique_count=86938
+[rank 0] Compact dispatch + combine legacy_selection_bw: 221.14 GB/s, avg_t=16994.53 us, min_t=16994.53 us, max_t=16994.53 us, deepep_style_rank_unique_bw=145.83 GB/s, selection_count=131072, rank_unique_count=86439
+[rank 4] Compact dispatch + combine legacy_selection_bw: 221.74 GB/s, avg_t=16948.32 us, min_t=16948.32 us, max_t=16948.32 us, deepep_style_rank_unique_bw=146.82 GB/s, selection_count=131072, rank_unique_count=86789
+[rank 3] Compact phase timing: dispatch=8430.53 us (222.89 GB/s), combine=8604.03 us (218.39 GB/s), total=17044.10 us (220.49 GB/s), deepep_style_rank_unique_total=145.84 GB/s
+[rank 5] Compact phase timing: dispatch=8444.26 us (222.52 GB/s), combine=8606.85 us (218.32 GB/s), total=17060.26 us (220.28 GB/s), deepep_style_rank_unique_total=145.57 GB/s
+[rank 0] Compact phase timing: dispatch=8444.67 us (222.51 GB/s), combine=8603.20 us (218.41 GB/s), total=17057.25 us (220.32 GB/s), deepep_style_rank_unique_total=145.30 GB/s
+[rank 2] Compact phase timing: dispatch=8432.93 us (222.82 GB/s), combine=8618.27 us (218.03 GB/s), total=17060.83 us (220.28 GB/s), deepep_style_rank_unique_total=145.56 GB/s
+[rank 6] Compact phase timing: dispatch=8409.44 us (223.45 GB/s), combine=8621.60 us (217.95 GB/s), total=17040.35 us (220.54 GB/s), deepep_style_rank_unique_total=146.28 GB/s
+[rank 1] Compact phase timing: dispatch=8423.07 us (223.08 GB/s), combine=8608.90 us (218.27 GB/s), total=17042.11 us (220.52 GB/s), deepep_style_rank_unique_total=145.79 GB/s
+[rank 7] Compact phase timing: dispatch=8408.83 us (223.46 GB/s), combine=8630.40 us (217.72 GB/s), total=17048.51 us (220.44 GB/s), deepep_style_rank_unique_total=146.10 GB/s
+[rank 4] Compact phase timing: dispatch=8114.21 us (231.58 GB/s), combine=8889.44 us (211.38 GB/s), total=17013.86 us (220.88 GB/s), deepep_style_rank_unique_total=146.26 GB/s

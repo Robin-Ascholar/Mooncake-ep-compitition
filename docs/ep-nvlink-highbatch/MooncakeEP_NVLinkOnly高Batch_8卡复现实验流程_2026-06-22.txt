@@ -1,0 +1,487 @@
+MooncakeEP NVLink-only high-batch 8卡复现实验流程
+日期：2026-06-22
+
+一、当前实验目标
+
+本流程用于复现当前 MooncakeEP 新增 NVLink-only compact high-batch 路径的 8 卡高 batch benchmark。
+
+当前路径的核心开关是：
+
+  MC_EP_TRANSPORT=nvlink_only
+  MC_EP_COMPACT_DISPATCH=1
+
+可选的 token-rank 去重实验开关是：
+
+  MC_EP_TOKEN_RANK_UNIQUE=1
+
+它表示：
+
+1. 保留 MooncakeEP 原有 Python/C++ 对外接口与默认路径。
+2. 显式选择新的 NVLink-only 实验后端。
+3. 使用 compact dispatch/combine 数据通路，避免旧 high-batch 下过大的稀疏 packed layout。
+4. 当前 benchmark 使用 identity expert output 语义验证 dispatch + combine 的完整闭环。
+5. 如果额外开启 MC_EP_TOKEN_RANK_UNIQUE=1，则同一个 token 发往同一个目标 rank 时只搬运一次 hidden payload，更接近 DeepEP intranode normal 的 token-rank layout 思路。
+
+二、当前代码位置
+
+主仓库：
+
+  /output/Mooncake
+
+当前实验分支：
+
+  ep-nvlink-compact-highbatch
+
+主要测试脚本：
+
+  /output/Mooncake/mooncake-wheel/tests/bench_mooncake_ep_high_batch.py
+
+主要实现文件：
+
+  /output/Mooncake/mooncake-ep/src/mooncake_ep_buffer.cpp
+  /output/Mooncake/mooncake-ep/src/mooncake_ep_nvlink_kernel.cu
+  /output/Mooncake/mooncake-wheel/mooncake/mooncake_ep_buffer.py
+
+三、推荐运行方式
+
+不要手动把很长的 LD_LIBRARY_PATH 拆成多行后再直接执行，例如：
+
+  LD_LIBRARY_PATH=/a:/b:/
+  c:/d
+
+这种写法会被 shell 当成多个命令，容易报：
+
+  No such file or directory
+  command not found
+
+推荐统一使用：
+
+  env -i bash -lc '...'
+
+这样可以在一个干净环境里重新设置 PATH、LD_LIBRARY_PATH、PYTHONPATH 等变量，避免 conda、用户 site-packages、旧环境变量干扰。
+
+四、8卡 16384 tokens benchmark 指令
+
+这是当前 16000 左右高 batch 量级的主复现命令。
+
+  cd /output/Mooncake
+
+  env -i bash -lc '
+  set -euo pipefail
+  cd /output/Mooncake
+  export PATH=/output/local/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  export LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libstdc++.so.6:/output/local_abi0/usr/lib/libglog.so.0
+  export LD_LIBRARY_PATH=/output/local_abi0/usr/lib:/output/local_abi0/usr/lib/x86_64-linux-gnu:/output/local/lib/x86_64-linux-gnu:/output/local/usr/lib/x86_64-linux-gnu:/output/Mooncake/mooncake-wheel/mooncake:/output/Mooncake/build_ep_abi0/mooncake-common:/output/Mooncake/build_ep_abi0/mooncake-integration:/usr/local/lib/python3.10/site-packages/torch/lib:/usr/local/cuda/lib64
+  export PYTHONPATH=/output/Mooncake/mooncake-wheel:/output/Mooncake/mooncake-wheel/tests
+  export PYTHONNOUSERSITE=1
+  export MC_FORCE_TCP=1
+  export MC_EP_TRANSPORT=nvlink_only
+  export MC_EP_COMPACT_DISPATCH=1
+  export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+  export MASTER_PORT=29652
+  python /output/Mooncake/mooncake-wheel/tests/bench_mooncake_ep_high_batch.py \
+    --num-processes 8 \
+    --num-tokens 16384 \
+    --hidden 7168 \
+    --num-topk 8 \
+    --num-experts 256 \
+    --check --check-dispatch --compact --phase-timing \
+    --num-warmups 1 --num-tests 3
+  '
+
+五、2026-06-22 实测结果
+
+本次测试机器重启后，使用上述命令重新跑通。
+
+初始化关键信息：
+
+  wrapper_nvlink_only=True
+  runtime_nvlink_only=True
+  fast_path=True
+  fallback=False
+
+正确性结果：
+
+  compact dispatch correctness ok
+  compact combine correctness ok
+  combine diff 约为 1.34e-6 到 1.35e-6
+
+吞吐结果：
+
+  Compact dispatch + combine bandwidth:
+    146.56 GB/s 到 146.68 GB/s
+
+阶段拆分：
+
+  dispatch:
+    约 11.68 ms 到 11.73 ms
+    约 160.2 GB/s 到 160.9 GB/s
+
+  combine:
+    约 13.07 ms 到 13.11 ms
+    约 143.3 GB/s 到 143.8 GB/s
+
+  phase total:
+    约 24.78 ms 到 24.81 ms
+    约 151.5 GB/s 到 151.7 GB/s
+
+六、如何判断跑的是新路径
+
+输出里需要看到每个 rank 类似下面的信息：
+
+  [rank X] init ok: wrapper_nvlink_only=True, runtime_nvlink_only=True, fast_path=True, fallback=False
+
+如果看到：
+
+  fallback=True
+
+或者没有出现 nvlink_only / compact 相关信息，就说明没有走当前实验路径，需要检查环境变量：
+
+  MC_EP_TRANSPORT=nvlink_only
+  MC_EP_COMPACT_DISPATCH=1
+
+七、常见问题
+
+1. shell 报 No such file or directory
+
+通常是 LD_LIBRARY_PATH 被错误换行拆开了。
+
+错误形式类似：
+
+  LD_LIBRARY_PATH=/output/local/lib/x86_64-linux-gnu:/
+  output/local/usr/lib/x86_64-linux-gnu:...
+
+第二行会被 shell 当成命令执行，所以报错。
+
+解决方式：直接复制第四节的 env -i bash -lc 完整命令。
+
+2. 输出里出现 No RDMA devices found
+
+当前 NVLink-only 实验路径仍会经过部分 Mooncake 初始化/控制面逻辑，所以日志中可能出现：
+
+  No RDMA devices found
+  Using TCP transport (MC_FORCE_TCP set)
+  Preferred HCA list is empty
+
+这些日志在当前实验中不是失败条件。真正需要看的是：
+
+  MC_EP_TRANSPORT=nvlink_only
+  fast_path=True
+  fallback=False
+  compact dispatch correctness ok
+  compact combine correctness ok
+
+3. MASTER_PORT 冲突
+
+如果报端口被占用，可以换一个端口，例如：
+
+  export MASTER_PORT=29660
+
+4. 显存占用
+
+16384 tokens 的测试会打印类似：
+
+  Allocating buffer size: 30092.03 MB
+
+这是当前 high-batch 测试规模下的 buffer hint 结果。后续优化方向之一仍然是继续降低 buffer layout 和 workspace 显存占用。
+
+八、其他测试规模
+
+如果只想快速 smoke test，可以把第四节命令里的 tokens 改小：
+
+  --num-tokens 512
+  --num-warmups 1 --num-tests 3
+
+如果要复现中等 high-batch：
+
+  --num-tokens 4096
+
+如果要复现今天的主要 high-batch：
+
+  --num-tokens 16384
+
+每次并行跑多个 benchmark 时，建议同时更换 MASTER_PORT。
+
+九、当前结论
+
+当前 NVLink-only compact 路径已经能在 8 卡 16384 tokens 下稳定通过 dispatch/combine 正确性验证。
+
+在当前 identity expert output benchmark 语义下，实测 dispatch + combine 总吞吐约为 146.6 GB/s，phase timing total 约为 151.6 GB/s。
+
+这说明当前 compact 数据通路在 high-batch 下已经明显吃到规模收益。后续继续优化时，重点应放在：
+
+1. 继续减少显存占用。
+2. 优化 combine 阶段。
+3. 进一步减少同步开销。
+4. 将当前 identity expert output benchmark 扩展到更接近真实 expert output 的测试。
+
+十、2026-06-22 benchmark 口径复查补充
+
+复查 DeepEP /output/DeepEP/tests/test_intranode.py 后，需要区分两个带宽口径。
+
+1. Mooncake compact selection-payload 口径
+
+当前 compact path 是按 expert selection 搬运：
+
+  selection_count = num_tokens * topk
+  payload_bytes = selection_count * hidden * sizeof(bf16)
+
+对于 8卡、16384 tokens、hidden=7168、topk=8：
+
+  selection_count = 131072
+  dispatch payload ~= 1.879 GB
+  combine payload ~= 1.879 GB
+
+该口径下，本次实测：
+
+  Compact dispatch + combine bandwidth: 147.1 - 148.2 GB/s
+  Compact phase timing total: 147.3 - 148.2 GB/s
+
+这个数字说明当前实现实际能搬运较大的 BF16 payload，但它不是 DeepEP intranode normal benchmark 的完全同口径指标。
+
+2. DeepEP-style rank-unique 口径
+
+DeepEP test_intranode.py 的 NVL 逻辑带宽近似使用：
+
+  dispatch_bf16_nvl_recv_bytes = recv_x.numel() * 2
+  bandwidth = dispatch_bf16_nvl_recv_bytes / time
+
+DeepEP normal dispatch 会先按目标 rank 做 token-rank layout。也就是说，如果一个 token 的 topk 中有多个 expert 落在同一张目标 rank，DeepEP 更接近按这个 token 到这个 rank 只搬一次 hidden payload 来统计，而不是按每个 expert selection 重复统计。
+
+因此我们在 benchmark 里补充了 DeepEP-style rank-unique 统计：
+
+  rank_unique_count = number of unique (token, dst_rank)
+  rank_unique_payload_bytes = rank_unique_count * hidden * sizeof(bf16)
+
+本次 8卡、16384 tokens 下：
+
+  selection_count = 131072
+  rank_unique_count ~= 86439 - 86938
+
+对应实测：
+
+  deepep_style dispatch+combine: 97.1 - 98.1 GB/s
+  deepep_style phase total: 97.4 - 98.3 GB/s
+
+3. 严谨结论
+
+所以当前不能简单说“151GB/s / DeepEP 172GB/s = 88%”就是完全同口径结果。
+
+更严谨的说法是：
+
+  - 按当前 Mooncake compact selection-payload 口径，8卡 16K high-batch 已达到约 147-148GB/s。
+  - 按更接近 DeepEP intranode normal 的 token-rank 去重 payload 口径，当前约 97-98GB/s。
+  - DeepEP 16K 记录中 dispatch 约 175.83GB/s、combine 约 172.42GB/s；如果以 DeepEP-style phase total 近似比较，当前约为 DeepEP 的 56%-57%。
+  - 如果以“实际 selection payload 搬运能力”看，当前路径已经证明高 batch 下能吃到 140GB/s 以上规模收益，但它还不是 DeepEP layout 同构实现。
+
+4. 后续优化含义
+
+这个复查说明，下一阶段真正要追 DeepEP 80%，重点不是继续包装统计，而是减少同一 token 发往同一 dst rank 时的重复 hidden payload 搬运：
+
+  - dispatch layout 从 selection-per-expert 逐步改为 token-rank unique pack；
+  - 同一个 token 到同一目标 rank 只搬一次 x；
+  - 在目标 rank 内保留该 token 对应多个 local expert 的 metadata；
+  - combine 阶段也按 token-rank unique payload 回传，再在 source rank 做 topk/expert 维度规约。
+
+这会更接近 DeepEP intranode normal 的结构性思想，也是后续性能继续接近 80% 的关键方向。
+
+十一、一键脚本运行方式
+
+为了避免手动复制很长的 LD_LIBRARY_PATH / PYTHONPATH 导致换行错误，仓库内新增脚本：
+
+  /output/Mooncake/scripts/run_ep_highbatch_bench.sh
+
+默认运行 8 卡 16384 tokens high-batch benchmark：
+
+  cd /output/Mooncake
+  ./scripts/run_ep_highbatch_bench.sh
+
+快速 2 卡 smoke test：
+
+  cd /output/Mooncake
+  TOKENS=128 NUM_PROCESSES=2 CUDA_VISIBLE_DEVICES=0,1 MASTER_PORT=29671 ./scripts/run_ep_highbatch_bench.sh
+
+只验证 NVLink-only 初始化：
+
+  cd /output/Mooncake
+  INIT_ONLY=1 NUM_PROCESSES=2 CUDA_VISIBLE_DEVICES=0,1 MASTER_PORT=29670 ./scripts/run_ep_highbatch_bench.sh
+
+常用可覆盖参数：
+
+  TOKENS=512 或 4096 或 16384
+  NUM_PROCESSES=8
+  CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+  MASTER_PORT=29680
+  NUM_WARMUPS=1
+  NUM_TESTS=3
+  CHECK=0             # 关闭 correctness check
+  PHASE_TIMING=0      # 关闭 phase timing
+  INIT_ONLY=1         # 只检查初始化
+  MC_EP_TOKEN_RANK_UNIQUE=1  # 开启 token-rank unique 去重实验路径
+
+脚本内部会自动设置：
+
+  LD_PRELOAD
+  LD_LIBRARY_PATH
+  PYTHONPATH
+  MC_FORCE_TCP=1
+  MC_EP_TRANSPORT=nvlink_only
+  MC_EP_COMPACT_DISPATCH=1
+
+因此后续优先使用该脚本，不再手动复制长环境变量命令。
+
+十二、2026-06-30 token-rank unique 进展
+
+1. 背景
+
+上一轮 benchmark 复查发现，topk=8 时当前 compact 路径的主要结构性差距在于：
+
+  selection_count = num_tokens * topk
+  rank_unique_count = unique(token, dst_rank)
+
+在 8卡、16384 tokens、hidden=7168、topk=8、experts=256 下，未去重时：
+
+  selection_count = 131072
+  rank_unique_count ~= 86400 - 86900
+  duplicate ratio ~= 1.51
+
+这说明同一个 token 的多个 topk expert 经常落到同一张目标 GPU 上。如果 dispatch 按 expert selection 重复搬运 x[token]，DeepEP-style rank-unique 口径会明显吃亏。
+
+2. 新增开关
+
+新增实验开关：
+
+  MC_EP_TOKEN_RANK_UNIQUE=1
+
+当前实现语义：
+
+  - dispatch 侧按 token 扫描 topk expert；
+  - 对同一个 token 的相同 dst_rank 只申请一个 compact recv row；
+  - x[token] 只向该 dst_rank 搬运一次；
+  - route_rank / route_row 仍为每个 topk selection 保留映射；
+  - 多个落在同一 dst_rank 的 selection 会指向同一个 route_row；
+  - combine 继续通过 route_rank / route_row 读取 payload，因此 benchmark 的 identity expert-output combine 语义不需要额外改动。
+
+3. 推荐运行命令
+
+8卡 16K correctness + benchmark：
+
+  cd /output/Mooncake
+  MC_EP_TOKEN_RANK_UNIQUE=1 TOKENS=16384 NUM_PROCESSES=8 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 MASTER_PORT=29804 NUM_WARMUPS=1 NUM_TESTS=2 ./scripts/run_ep_highbatch_bench.sh
+
+如果只想快速确认路径可用：
+
+  cd /output/Mooncake
+  MC_EP_TOKEN_RANK_UNIQUE=1 TOKENS=512 NUM_PROCESSES=8 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 MASTER_PORT=29802 NUM_WARMUPS=1 NUM_TESTS=2 ./scripts/run_ep_highbatch_bench.sh
+
+4. 2026-06-30 8卡 16K 实测结果
+
+本次命令：
+
+  MC_EP_TOKEN_RANK_UNIQUE=1 TOKENS=16384 NUM_PROCESSES=8 CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 MASTER_PORT=29804 NUM_WARMUPS=1 NUM_TESTS=2 ./scripts/run_ep_highbatch_bench.sh
+
+初始化状态：
+
+  wrapper_nvlink_only=True
+  runtime_nvlink_only=True
+  fast_path=True
+  fallback=False
+
+正确性：
+
+  compact dispatch correctness ok
+  compact combine correctness ok
+  combine diff ~= 1.34e-6 到 1.35e-6
+
+吞吐结果：
+
+  Compact dispatch + combine legacy_selection_bw:
+    约 217.7 - 219.6 GB/s
+
+  deepep_style_rank_unique_bw:
+    约 143.6 - 145.1 GB/s
+
+阶段拆分：
+
+  dispatch:
+    约 8.12 - 8.48 ms
+
+  combine:
+    约 8.58 - 8.88 ms
+
+  phase total:
+    约 17.01 - 17.07 ms
+
+  deepep_style_rank_unique_total:
+    约 145.3 - 146.3 GB/s
+
+5. 和去重前对比
+
+未开启 MC_EP_TOKEN_RANK_UNIQUE 时，同一组 8卡 16K topk=8 benchmark 的 DeepEP-style rank-unique 口径约为：
+
+  deepep_style dispatch+combine: 97 - 98 GB/s
+  deepep_style phase total: 97 - 98 GB/s
+
+开启 token-rank unique 后：
+
+  deepep_style dispatch+combine: 144 - 145 GB/s
+  deepep_style phase total: 145 - 146 GB/s
+
+因此这一步是当前最明显的结构性收益：不是单纯换统计口径，而是减少了同一 token 到同一目标 GPU 的重复 hidden payload 搬运。
+
+6. 2026-06-30 显存缩容更新
+
+token-rank unique 的 buffer/workspace layout 已经同步缩容。
+
+旧 compact capacity 上限是：
+
+  recv_capacity = num_ranks * num_tokens * topk
+
+更新后在 MC_EP_TOKEN_RANK_UNIQUE=1 下：
+
+  route_capacity = num_tokens * topk
+  recv_capacity = num_ranks * num_tokens
+
+也就是说：
+
+  - route_rank / route_row 仍然按每个 topk selection 保留映射；
+  - recv_x / src_rank / src_token / expert 只按 token-rank unique row 分配；
+  - combine 继续通过 route_rank / route_row 找到共享的 recv row。
+
+实测 buffer 分配变化：
+
+  2卡 128 tokens:
+    58.79 MB -> 7.36 MB
+
+  8卡 512 tokens:
+    约 940 MB -> 117.60 MB
+
+  8卡 16384 tokens:
+    30092.03 MB -> 3763.34 MB
+
+8卡 16384 tokens、CHECK=1 正确性重新通过：
+
+  compact dispatch correctness ok
+  compact combine correctness ok
+  combine diff ~= 1.34e-6 到 1.35e-6
+
+性能基本保持：
+
+  deepep_style_rank_unique_bw:
+    约 145.2 - 146.2 GB/s
+
+  deepep_style_rank_unique_total:
+    约 145.4 - 146.3 GB/s
+
+当前仍需注意：benchmark 使用 identity expert output 语义。真实 MoE expert 输出下，还需要继续完善每个 token-rank row 内的 local expert metadata 和 expert output 回传语义。
+
+7. 当前推荐结论
+
+对外接口仍保持 Buffer / dispatch / combine 形状不变；新优化通过显式环境变量进入实验路径。
+
+后续对比 DeepEP intranode normal 时，优先看：
+
+  deepep_style_rank_unique_bw
+  deepep_style_rank_unique_total
+
+不要用 legacy_selection_bw 直接和 DeepEP 对比。legacy_selection_bw 主要用于观察旧 selection-payload 分子下的数据搬运能力。
