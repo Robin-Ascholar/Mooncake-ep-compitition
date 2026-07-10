@@ -80,7 +80,7 @@ deepep_style_rank_unique_total:
   145.30 - 146.28 GB/s
 ```
 
-DeepEP baseline 来自 `docs/ep-nvlink-highbatch/DeepEP八卡高Batch性能测试_2026-06-14.txt` 中的 8GPU 16K 记录：
+DeepEP baseline 来自 `docs/ep-nvlink-highbatch/archive/DeepEP八卡高Batch性能测试_2026-06-14.txt` 中的 8GPU 16K 记录：
 
 ```text
 dispatch: 175.83 GB/s
@@ -144,4 +144,4 @@ token-rank unique 前，top-k 越大，同 token 同 rank 重复 payload 越明�
 - 当前 benchmark 使用 identity expert-output 语义，不包含真实 expert 计算。
 - 当前路径只针对单机 8GPU NVLink high-batch。
 - 原 low-latency/RDMA path 不是本次性能目标。
-- DeepEP baseline 原始日志建议随最终提交一起放入 `logs/`，便于评审核验。
+- DeepEP baseline 原始记录保存在 `docs/ep-nvlink-highbatch/archive/DeepEP八卡高Batch性能测试_2026-06-14.txt`，MooncakeEP 复现日志保存在 `docs/ep-nvlink-highbatch/logs/`。

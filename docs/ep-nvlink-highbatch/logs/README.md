@@ -37,7 +37,7 @@ compact combine correctness ok
 DeepEP 8GPU 16K baseline is documented in:
 
 ```text
-docs/ep-nvlink-highbatch/DeepEP八卡高Batch性能测试_2026-06-14.txt
+docs/ep-nvlink-highbatch/archive/DeepEP八卡高Batch性能测试_2026-06-14.txt
 ```
 
 The relevant baseline row is:

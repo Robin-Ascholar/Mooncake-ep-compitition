@@ -9,17 +9,17 @@
 - [ ] `docs/ep-nvlink-highbatch/DESIGN.md` 说明接口边界、数据流、layout、同步和限制。
 - [ ] `docs/ep-nvlink-highbatch/COMMUNITY.md` 说明仓库地址、PR 情况和未完成事项。
 - [ ] `scripts/run_ep_highbatch_bench.sh` 可直接运行。
-- [ ] `logs/` 中保留关键 benchmark 输出。
+- [ ] `docs/ep-nvlink-highbatch/logs/` 中保留关键 benchmark 输出。
 
 ## 建议保留日志
 
 ```text
-logs/build_log.txt
-logs/mooncake_2gpu_128_check.txt
-logs/mooncake_8gpu_512_smoke.txt
-logs/mooncake_8gpu_16k_check.txt
-logs/deepep_8gpu_16k_baseline.txt
-logs/mooncake_original_nvlink_ipc_8gpu.txt
+docs/ep-nvlink-highbatch/logs/build_log.txt
+docs/ep-nvlink-highbatch/logs/mooncake_2gpu_128_check.txt
+docs/ep-nvlink-highbatch/logs/mooncake_8gpu_512_smoke.txt
+docs/ep-nvlink-highbatch/logs/mooncake_8gpu_16k_check.txt
+docs/ep-nvlink-highbatch/archive/DeepEP八卡高Batch性能测试_2026-06-14.txt
+docs/ep-nvlink-highbatch/archive/MooncakeEP_IPC与DeepEP高Batch对比_2026-06-19.txt
 ```
 
 如果部分 baseline 日志没有原始文件，至少应在 `EVALUATION.md` 中说明数值来源。

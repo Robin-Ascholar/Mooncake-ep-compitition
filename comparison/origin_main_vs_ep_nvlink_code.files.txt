@@ -1,9 +1,0 @@
-M	mooncake-ep/include/mooncake_ep_api.cuh
-M	mooncake-ep/include/mooncake_ep_buffer.h
-M	mooncake-ep/setup.py
-M	mooncake-ep/src/CMakeLists.txt
-M	mooncake-ep/src/ep_py.cpp
-M	mooncake-ep/src/mooncake_ep_buffer.cpp
-A	mooncake-ep/src/mooncake_ep_nvlink_kernel.cu
-M	mooncake-wheel/mooncake/mooncake_ep_buffer.py
-A	mooncake-wheel/tests/bench_mooncake_ep_high_batch.py

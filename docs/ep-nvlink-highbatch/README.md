@@ -11,6 +11,37 @@
 
 本工作聚焦单机 8 卡 NVLink high-batch Expert Parallelism 通信，不覆盖跨机 RDMA 或容错后端任务。
 
+## 文件结构
+
+正式提交材料：
+
+```text
+README.md                 赛题方向、核心贡献和主结果
+DESIGN.md                 设计说明
+RUNNING.md                构建与复现命令
+EVALUATION.md             实验报告和指标口径
+COMMUNITY.md              社区贡献说明和未完成事项
+SUBMISSION_CHECKLIST.md   提交检查清单
+```
+
+支撑材料：
+
+```text
+logs/                     构建、正确性和性能测试输出
+comparison/               与 upstream origin/main 的 diff 辅助材料
+archive/                  开发过程记录和早期实验文档
+```
+
+评审优先阅读顺序建议：
+
+```text
+1. ../../SUBMISSION.md
+2. README.md
+3. EVALUATION.md
+4. RUNNING.md
+5. DESIGN.md
+```
+
 ## 核心贡献
 
 - 保留 MooncakeEP 对外 Buffer 接口形状，新增显式启用的 NVLink-only high-batch backend。
@@ -108,6 +139,8 @@ docs/ep-nvlink-highbatch/DESIGN.md
 docs/ep-nvlink-highbatch/EVALUATION.md
 docs/ep-nvlink-highbatch/RUNNING.md
 docs/ep-nvlink-highbatch/COMMUNITY.md
+docs/ep-nvlink-highbatch/logs/README.md
+docs/ep-nvlink-highbatch/comparison/README_origin_diff.md
 ```
 
 ## 指标说明

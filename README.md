@@ -1,3 +1,34 @@
+## CCF Mooncake EP High-Batch Submission
+
+This fork contains a competition submission for CCF Mooncake task 8.2, basic task 2: high-batch MoE Dispatch/Combine throughput for MooncakeEP.
+
+Main entry points for reviewers:
+
+- [Submission Overview](SUBMISSION.md)
+- [High-Batch EP README](docs/ep-nvlink-highbatch/README.md)
+- [Design](docs/ep-nvlink-highbatch/DESIGN.md)
+- [Running and Reproduction](docs/ep-nvlink-highbatch/RUNNING.md)
+- [Evaluation Report](docs/ep-nvlink-highbatch/EVALUATION.md)
+- [Benchmark Logs](docs/ep-nvlink-highbatch/logs/README.md)
+
+Headline result on 8 x NVIDIA A800-SXM4-80GB, 16K tokens, hidden=7168, topk=8:
+
+```text
+MooncakeEP NVLink-only high-batch backend:
+  deepep_style_rank_unique_bw:    145.83-146.88 GB/s
+  deepep_style_rank_unique_total: 145.30-146.28 GB/s
+
+DeepEP 8GPU 16K baseline:
+  combine bandwidth: 172.42 GB/s
+
+Ratio:
+  84.27%-84.84%
+```
+
+The original upstream Mooncake README continues below.
+
+---
+
 <div align="center">
   <img src=image/mooncake-icon.png width=44% />
   <h2 align="center">
