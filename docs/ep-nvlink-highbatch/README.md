@@ -20,6 +20,7 @@ README.md                 赛题方向、核心贡献和主结果
 DESIGN.md                 设计说明
 RUNNING.md                构建与复现命令
 EVALUATION.md             实验报告和指标口径
+SOLUTION_DRAFT.md         方案文档 / PPT / 展示视频正文草稿
 COMMUNITY.md              社区贡献说明和未完成事项
 SUBMISSION_CHECKLIST.md   提交检查清单
 ```
@@ -40,6 +41,7 @@ archive/                  开发过程记录和早期实验文档
 3. EVALUATION.md
 4. RUNNING.md
 5. DESIGN.md
+6. SOLUTION_DRAFT.md
 ```
 
 ## 核心贡献

@@ -103,6 +103,7 @@ Detailed instructions are in [RUNNING.md](docs/ep-nvlink-highbatch/RUNNING.md).
 - [Design](docs/ep-nvlink-highbatch/DESIGN.md)
 - [Evaluation](docs/ep-nvlink-highbatch/EVALUATION.md)
 - [Running](docs/ep-nvlink-highbatch/RUNNING.md)
+- [Solution Draft for Report/PPT](docs/ep-nvlink-highbatch/SOLUTION_DRAFT.md)
 - [Community and Remaining Work](docs/ep-nvlink-highbatch/COMMUNITY.md)
 - [Submission Checklist](docs/ep-nvlink-highbatch/SUBMISSION_CHECKLIST.md)
 - [Benchmark Logs](docs/ep-nvlink-highbatch/logs/README.md)
